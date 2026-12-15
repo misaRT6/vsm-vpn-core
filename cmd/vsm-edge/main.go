@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -8,8 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"vsm-core/pkg/camouflage"
@@ -25,8 +28,13 @@ func runKeygen(args []string) {
 	decoy := fs.String("decoy", "https://example.org", "Target decoy website URL to reverse-proxy")
 	userName := fs.String("user", "main", "Initial username label")
 	panelAddr := fs.String("panel-addr", "127.0.0.1:2053", "Web management panel listen address")
-	panelPass := fs.String("panel-pass", "admin", "Initial panel admin password")
+	panelPass := fs.String("panel-pass", "", "Initial panel admin password (empty = auto-generate random)")
 	_ = fs.Parse(args)
+
+	rawPass := strings.TrimSpace(*panelPass)
+	if rawPass == "" {
+		rawPass = panel.GenerateRandomHex(8)
+	}
 
 	privHex, pubHex, err := proto.GenerateX25519Keypair()
 	if err != nil {
@@ -36,7 +44,7 @@ func runKeygen(args []string) {
 	if err != nil {
 		log.Fatalf("psk error: %v", err)
 	}
-	passHash, err := panel.HashPassword(*panelPass)
+	passHash, err := panel.HashPassword(rawPass)
 	if err != nil {
 		log.Fatalf("password hash error: %v", err)
 	}
@@ -127,7 +135,7 @@ func runKeygen(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("Generated:\n  Server: %s\n  Client: %s\nServerPub: %s\nUserPSK:   %s\nPanel:     http://%s (admin / %s)\n",
-		srvPath, cliPath, pubHex, pskHex, *panelAddr, *panelPass)
+		srvPath, cliPath, pubHex, pskHex, *panelAddr, rawPass)
 }
 
 func main() {
@@ -162,6 +170,8 @@ func main() {
 	}
 	defer edge.Close()
 
+	var panelCtrl *panel.Panel
+	var panelSrv *http.Server
 	if cfg.Panel.Enabled {
 		pAddr := cfg.Panel.ListenAddr
 		if pAddr == "" {
@@ -171,7 +181,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("[vsm-panel] init error: %v", err)
 		}
-		panelSrv := &http.Server{
+		panelCtrl = p
+		panelSrv = &http.Server{
 			Addr:              pAddr,
 			Handler:           p.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
@@ -192,11 +203,41 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("[vsm-edge] listening on %s -> decoy %s (ws: %s, users: %d)", cfg.ListenAddr, cfg.RelayUpstream, cfg.WSPathPrefix, len(cfg.Users))
-	if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
-		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		log.Fatal(srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile))
-	} else {
-		log.Fatal(srv.ListenAndServe())
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("[vsm-edge] listening on %s -> decoy %s (ws: %s, users: %d)", cfg.ListenAddr, cfg.RelayUpstream, cfg.WSPathPrefix, len(cfg.Users))
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			errCh <- srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			errCh <- srv.ListenAndServe()
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			log.Fatalf("[vsm-edge] server error: %v", err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("[vsm-edge] получён сигнал остановки, выполняем graceful shutdown...")
+		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+		if panelSrv != nil {
+			_ = panelSrv.Shutdown(shCtx)
+		}
+		if panelCtrl != nil {
+			if err := panelCtrl.SaveState(); err != nil {
+				log.Printf("[vsm-panel] failed to flush traffic stats on shutdown: %v", err)
+			} else {
+				log.Printf("[vsm-panel] статистика трафика сохранена в %s", *cfgPath)
+			}
+		}
+		edge.Close()
+		log.Printf("[vsm-edge] остановлен корректно")
 	}
 }

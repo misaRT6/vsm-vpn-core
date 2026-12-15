@@ -138,6 +138,18 @@ func (l *loginLimiter) IsBlocked(ip string) bool {
 func (l *loginLimiter) RecordFail(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now().Unix()
+	if len(l.attempts) > 2048 {
+		for k, v := range l.attempts {
+			if v.blockedTo > 0 && now >= v.blockedTo {
+				delete(l.attempts, k)
+			}
+		}
+		// Если всё ещё > 4096 (флуд с уникальных IP), сбрасываем карту против OOM.
+		if len(l.attempts) > 4096 {
+			l.attempts = make(map[string]*loginAttempt)
+		}
+	}
 	a, ok := l.attempts[ip]
 	if !ok {
 		a = &loginAttempt{}
@@ -145,7 +157,7 @@ func (l *loginLimiter) RecordFail(ip string) {
 	}
 	a.fails++
 	if a.fails >= 5 {
-		a.blockedTo = time.Now().Unix() + 300 // 5 минут блокировка после 5 неудач
+		a.blockedTo = now + 300 // 5 минут блокировка после 5 неудач
 	}
 }
 

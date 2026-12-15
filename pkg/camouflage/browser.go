@@ -223,6 +223,7 @@ type BrowserEngine struct {
 	cachedIPAt time.Time
 	ipMu       sync.RWMutex
 	httpClient *http.Client
+	dohClient  *http.Client
 	rawDialFn  func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
@@ -267,6 +268,22 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	eng.httpClient = &http.Client{
 		Transport: tr,
 		Timeout:   time.Duration(cfg.HandshakeTimeoutSec) * time.Second,
+	}
+	dohTr := &http.Transport{
+		MaxIdleConns:        4,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 8 * time.Second,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+			}
+			return eng.dialUTLS(ctx, host, addr, []string{"http/1.1"})
+		},
+	}
+	eng.dohClient = &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: dohTr,
 	}
 	return eng, nil
 }
@@ -318,14 +335,8 @@ func (e *BrowserEngine) queryDoH(ctx context.Context, domain string) string {
 		return ""
 	}
 	req.Header.Set("Accept", "application/dns-json")
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-	}
-	if e.rawDialFn != nil {
-		tr.DialContext = e.rawDialFn
-	}
-	client := &http.Client{Timeout: 4 * time.Second, Transport: tr}
-	resp, err := client.Do(req)
+	req.Header.Set("User-Agent", e.cfg.UserAgent)
+	resp, err := e.dohClient.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -389,7 +400,7 @@ func selectUTLSHelloID(fp string) utls.ClientHelloID {
 
 func (e *BrowserEngine) isChromiumFP() bool {
 	fp := strings.ToLower(strings.TrimSpace(e.cfg.UTLSFingerprint))
-	return fp == "" || fp == "chrome" || fp == "edge"
+	return fp == "" || fp == "chrome" || fp == "edge" || fp == "random" || fp == "randomized"
 }
 
 func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr string, alpn []string) (net.Conn, error) {

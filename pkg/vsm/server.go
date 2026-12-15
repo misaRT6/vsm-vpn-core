@@ -683,15 +683,46 @@ func (s *EdgeServer) ActiveSessionsList() []ActiveSessionInfo {
 	return out
 }
 
+func (s *EdgeServer) RenameUserStats(oldName, newName string) {
+	if oldName == "" || newName == "" || oldName == newName {
+		return
+	}
+	s.userStatsMu.Lock()
+	if uc, ok := s.userStats[oldName]; ok {
+		s.userStats[newName] = uc
+		delete(s.userStats, oldName)
+	}
+	s.userStatsMu.Unlock()
+}
+
+func (s *EdgeServer) KickUserSessions(userName string) int {
+	var toClose []func()
+	s.liveSessMu.RLock()
+	for _, ls := range s.liveSess {
+		if ls.user == userName && ls.closeFn != nil {
+			toClose = append(toClose, ls.closeFn)
+		}
+	}
+	s.liveSessMu.RUnlock()
+	for _, fn := range toClose {
+		fn()
+	}
+	return len(toClose)
+}
+
 func (s *EdgeServer) KickSession(id string) bool {
 	s.liveSessMu.RLock()
 	ls, ok := s.liveSess[id]
+	var closeFn func()
+	if ok {
+		closeFn = ls.closeFn
+	}
 	s.liveSessMu.RUnlock()
 	if !ok {
 		return false
 	}
-	if ls.closeFn != nil {
-		ls.closeFn()
+	if closeFn != nil {
+		closeFn()
 	}
 	s.AddLog("WARN", "PANEL", ls.ip, ls.user, fmt.Sprintf("Admin disconnected session %s", id))
 	return true
@@ -753,6 +784,28 @@ func (s *EdgeServer) UpdateConfig(next ServerConfig) error {
 	s.wsPathPrefix = wsPref
 	s.blockedNets = parseBlockedCIDRs(next.BlockedCIDRs)
 	s.cfgMu.Unlock()
+
+	// Отключаем активные сессии удалённых, выключенных или просроченных пользователей немедленно.
+	nowSec := time.Now().Unix()
+	allowed := make(map[string]bool, len(next.Users))
+	for _, u := range next.Users {
+		en := u.Enabled == nil || *u.Enabled
+		notExp := u.ExpiresAt == 0 || nowSec <= u.ExpiresAt
+		if en && notExp {
+			allowed[u.Name] = true
+		}
+	}
+	var toKick []func()
+	s.liveSessMu.RLock()
+	for _, ls := range s.liveSess {
+		if !allowed[ls.user] && ls.closeFn != nil {
+			toKick = append(toKick, ls.closeFn)
+		}
+	}
+	s.liveSessMu.RUnlock()
+	for _, fn := range toKick {
+		fn()
+	}
 
 	s.AddLog("INFO", "SYS", "", "", fmt.Sprintf("Hot-reloaded config (users=%d, decoy=%s, ws=%s)", len(next.Users), next.RelayUpstream, wsPref))
 	return nil
@@ -853,8 +906,22 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	uc := s.getOrCreateUserCounters(keys.UserName)
+	var sessionStreams atomic.Int32
+	sessID := fmt.Sprintf("vsm-%d", s.sessSeq.Add(1))
+	ls := &liveSession{
+		id:          sessID,
+		user:        keys.UserName,
+		ip:          clientIP,
+		connectedAt: time.Now().Unix(),
+		streams:     &sessionStreams,
+		closeFn:     func() { _ = ws.Close() },
+	}
+
+	// Атомарная проверка лимитов и резервация слота под liveSessMu устраняет TOCTOU-гонку.
+	s.liveSessMu.Lock()
 	if uk, ok := s.userReg.Get(keys.UserName); ok {
 		if uk.MaxSessions > 0 && int(uc.activeSessions.Load()) >= uk.MaxSessions {
+			s.liveSessMu.Unlock()
 			s.handshakesFail.Add(1)
 			s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Max sessions limit reached (%d)", uk.MaxSessions))
 			antiProbeJitterDelay()
@@ -862,6 +929,7 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes {
+			s.liveSessMu.Unlock()
 			s.handshakesFail.Add(1)
 			s.AddLog("WARN", "ACL", clientIP, keys.UserName, "Traffic quota exceeded")
 			antiProbeJitterDelay()
@@ -869,44 +937,18 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
 	if tuning.MaxGlobalSessions > 0 && int(s.activeSessions.Load()) >= tuning.MaxGlobalSessions {
+		s.liveSessMu.Unlock()
 		s.handshakesFail.Add(1)
 		s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Global max sessions reached (%d)", tuning.MaxGlobalSessions))
 		antiProbeJitterDelay()
 		_ = ws.Close()
 		return
 	}
-
-	var sessionStreams atomic.Int32
-	sessID := fmt.Sprintf("vsm-%d", s.sessSeq.Add(1))
-	aeadConn := proto.NewAEADWSConn(ws, false, keys)
-	ls := &liveSession{
-		id:          sessID,
-		user:        keys.UserName,
-		ip:          clientIP,
-		connectedAt: time.Now().Unix(),
-		streams:     &sessionStreams,
-		closeFn:     func() { _ = aeadConn.Close() },
-	}
-	s.liveSessMu.Lock()
 	s.liveSess[sessID] = ls
-	s.liveSessMu.Unlock()
-
-	if err := ws.WriteMessage(websocket.BinaryMessage, ackPacket); err != nil {
-		s.liveSessMu.Lock()
-		delete(s.liveSess, sessID)
-		s.liveSessMu.Unlock()
-		_ = aeadConn.Close()
-		return
-	}
-
-	s.handshakesOK.Add(1)
 	s.activeSessions.Add(1)
 	uc.activeSessions.Add(1)
-	uc.lastSeen.Store(time.Now().Unix())
-	uc.lastIP.Store(clientIP)
-	s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM tunnel established (%s)", sessID))
+	s.liveSessMu.Unlock()
 
 	defer func() {
 		s.liveSessMu.Lock()
@@ -917,6 +959,25 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		uc.lastSeen.Store(time.Now().Unix())
 		s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM tunnel closed (%s)", sessID))
 	}()
+
+	// Отправляем ackPacket ДО запуска NewAEADWSConn (и его горутины runJitterHeartbeat),
+	// исключая гонку конкурентной записи в gorilla/websocket.
+	_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := ws.WriteMessage(websocket.BinaryMessage, ackPacket); err != nil {
+		_ = ws.Close()
+		return
+	}
+	_ = ws.SetWriteDeadline(time.Time{})
+
+	aeadConn := proto.NewAEADWSConn(ws, false, keys)
+	s.liveSessMu.Lock()
+	ls.closeFn = func() { _ = aeadConn.Close() }
+	s.liveSessMu.Unlock()
+
+	s.handshakesOK.Add(1)
+	uc.lastSeen.Store(time.Now().Unix())
+	uc.lastIP.Store(clientIP)
+	s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM tunnel established (%s)", sessID))
 
 	aeadConn.SetTrafficHook(func(sent, recv int64) {
 		if sent > 0 {
@@ -929,7 +990,14 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			uc.bytesUp.Add(recv)
 			ls.bytesUp.Add(recv)
 		}
-		uc.lastSeen.Store(time.Now().Unix())
+		now := time.Now().Unix()
+		uc.lastSeen.Store(now)
+		// Мгновенная отсечка активной сессии при превышении квоты трафика, отключении или истечении срока.
+		if uk, ok := s.userReg.Get(keys.UserName); !ok || !uk.Enabled ||
+			(uk.ExpiresAt > 0 && now > uk.ExpiresAt) ||
+			(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
+			go func() { _ = aeadConn.Close() }()
+		}
 	})
 
 	kaSec := tuning.YamuxKeepAliveSec
@@ -1126,6 +1194,9 @@ func proxyChatToRelay(clientWS *websocket.Conn, r *http.Request, relayURL *url.U
 	}
 	go pipe(upWS, clientWS)
 	go pipe(clientWS, upWS)
+	<-errCh
+	_ = clientWS.Close()
+	_ = upWS.Close()
 	<-errCh
 }
 

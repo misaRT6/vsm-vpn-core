@@ -2,6 +2,7 @@ package panel
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -158,12 +160,22 @@ func (p *Panel) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		if _, ok := verifySessionToken(ck.Value, p.sessionKey); !ok {
+		p.mu.Lock()
+		key := p.sessionKey
+		p.mu.Unlock()
+		if _, ok := verifySessionToken(ck.Value, key); !ok {
 			writeErr(w, http.StatusUnauthorized, "session expired")
 			return
 		}
 		next(w, r)
 	}
+}
+
+// SaveState сохраняет текущее состояние конфига и накопленного трафика на диск (для graceful shutdown).
+func (p *Panel) SaveState() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.saveConfigLocked(p.edge.Config())
 }
 
 func (p *Panel) saveConfigLocked(cfg vsm.ServerConfig) error {
@@ -220,12 +232,17 @@ func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.limiter.RecordSuccess(ip)
-	tok := signSessionToken(body.Username, p.sessionKey, time.Now().Add(sessionTTL).Unix())
+	p.mu.Lock()
+	key := p.sessionKey
+	p.mu.Unlock()
+	tok := signSessionToken(body.Username, key, time.Now().Add(sessionTTL).Unix())
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPS,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
@@ -494,7 +511,23 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if action == "reset" && r.Method == http.MethodPost {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cfg := p.edge.Config()
+		found := false
+		for i := range cfg.Users {
+			if cfg.Users[i].Name == name {
+				cfg.Users[i].TrafficUsedBytes = 0
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
 		p.edge.ResetUserTraffic(name)
+		_ = p.saveConfigLocked(cfg)
 		p.edge.AddLog("INFO", "PANEL", reqIP(r), name, "Reset client traffic counters")
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
@@ -545,8 +578,14 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing := cfg.Users[idx]
+		oldName := existing.Name
 		if req.Name != "" {
-			existing.Name = strings.TrimSpace(req.Name)
+			newName := strings.TrimSpace(req.Name)
+			if newName == "" || strings.ContainsAny(newName, "/\\?&# ") {
+				writeErr(w, http.StatusBadRequest, "invalid client name (no spaces or slashes)")
+				return
+			}
+			existing.Name = newName
 		}
 		if req.PSKHex != "" {
 			existing.PSKHex = req.PSKHex
@@ -562,7 +601,13 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 			existing.SubToken = GenerateRandomHex(16)
 		}
 		cfg.Users[idx] = existing
+		if oldName != existing.Name {
+			p.edge.RenameUserStats(oldName, existing.Name)
+		}
 		if err := p.saveConfigLocked(cfg); err != nil {
+			if oldName != existing.Name {
+				p.edge.RenameUserStats(existing.Name, oldName)
+			}
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -804,7 +849,14 @@ func (p *Panel) handleUsersResetAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.edge.ResetAllTraffic()
+	cfg := p.edge.Config()
+	for i := range cfg.Users {
+		cfg.Users[i].TrafficUsedBytes = 0
+	}
+	_ = p.saveConfigLocked(cfg)
 	p.edge.AddLog("WARN", "PANEL", reqIP(r), "", "Reset traffic counters for ALL clients")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -899,6 +951,39 @@ func (p *Panel) handleTLSInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, InspectCert(cfg.TLSCertFile, cfg.TLSKeyFile))
 }
 
+func (p *Panel) safeCertPath(requested, defaultFile string) (string, error) {
+	baseDir := "configs/certs"
+	if p.configPath != "" {
+		baseDir = filepath.Join(filepath.Dir(p.configPath), "certs")
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	name := strings.TrimSpace(requested)
+	if name == "" {
+		name = defaultFile
+	} else {
+		// Берём только имя файла, полностью исключая Path Traversal (../) и запись в произвольные пути.
+		if strings.Contains(name, "..") {
+			return "", fmt.Errorf("invalid path traversal in %q", requested)
+		}
+		name = filepath.Base(name)
+	}
+	if name == "." || name == "/" || name == "\\" || name == "" {
+		name = defaultFile
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".pem") && !strings.HasSuffix(strings.ToLower(name), ".crt") && !strings.HasSuffix(strings.ToLower(name), ".key") {
+		name += ".pem"
+	}
+	target := filepath.Join(absBase, name)
+	rel, err := filepath.Rel(absBase, target)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("path escapes cert directory")
+	}
+	return target, nil
+}
+
 func (p *Panel) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -914,21 +999,25 @@ func (p *Panel) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if strings.TrimSpace(req.CertPath) == "" {
-		req.CertPath = "configs/vsm-cert.pem"
+	certPath, err := p.safeCertPath(req.CertPath, "vsm-cert.pem")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	if strings.TrimSpace(req.KeyPath) == "" {
-		req.KeyPath = "configs/vsm-key.pem"
+	keyPath, err := p.safeCertPath(req.KeyPath, "vsm-key.pem")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	info, err := GenerateSelfSignedCert(req.Domains, req.CertPath, req.KeyPath, req.ValidDays)
+	info, err := GenerateSelfSignedCert(req.Domains, certPath, keyPath, req.ValidDays)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	p.mu.Lock()
 	cfg := p.edge.Config()
-	cfg.TLSCertFile = req.CertPath
-	cfg.TLSKeyFile = req.KeyPath
+	cfg.TLSCertFile = certPath
+	cfg.TLSKeyFile = keyPath
 	_ = p.saveConfigLocked(cfg)
 	p.mu.Unlock()
 	p.edge.AddLog("INFO", "PANEL", reqIP(r), "", fmt.Sprintf("Generated ECDSA TLS cert (%s, %dd)", info.Subject, info.DaysLeft))
@@ -1003,18 +1092,38 @@ func (p *Panel) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		cfg.Panel.Username = strings.TrimSpace(req.NewUsername)
 	}
 	if req.NewPassword != "" {
+		if len(req.NewPassword) < 6 {
+			writeErr(w, http.StatusBadRequest, "new password must be at least 6 characters")
+			return
+		}
 		h, err := HashPassword(req.NewPassword)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		cfg.Panel.PasswordHash = h
+		// Ротируем sessionKey, чтобы все ранее выданные cookie стали недействительны.
+		newKeyHex := GenerateRandomHex(32)
+		cfg.Panel.SessionKey = newKeyHex
+		p.sessionKey = []byte(newKeyHex)
 	}
 	if err := p.saveConfigLocked(cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	p.edge.AddLog("WARN", "PANEL", reqIP(r), cfg.Panel.Username, "Updated panel admin credentials")
+	// Перевыпускаем свежий cookie текущей сессии администратора
+	tok := signSessionToken(cfg.Panel.Username, p.sessionKey, time.Now().Add(sessionTTL).Unix())
+	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+	p.edge.AddLog("WARN", "PANEL", reqIP(r), cfg.Panel.Username, "Updated panel admin credentials (session key rotated)")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1025,16 +1134,23 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := p.edge.Config()
+	stats := p.edge.UserStatsSnapshot()
+	tokBytes := []byte(token)
 	for _, u := range cfg.Users {
-		if u.SubToken != "" && u.SubToken == token {
+		if u.SubToken != "" && subtle.ConstantTimeCompare([]byte(u.SubToken), tokBytes) == 1 {
 			if u.Enabled != nil && !*u.Enabled {
 				http.Error(w, "subscription disabled", http.StatusForbidden)
 				return
 			}
 			uri := p.buildUserVSMURI(cfg, u, r)
+			st := stats[u.Name]
+			up, dn := st.BytesUp, st.BytesDown
+			if up == 0 && dn == 0 {
+				dn = u.TrafficUsedBytes
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Profile-Title", base64.StdEncoding.EncodeToString([]byte("VSM-"+u.Name)))
-			w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", u.TrafficUsedBytes, u.TrafficLimitBytes, u.ExpiresAt))
+			w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", up, dn, u.TrafficLimitBytes, u.ExpiresAt))
 			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(uri + "\n"))))
 			return
 		}

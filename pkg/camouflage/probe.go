@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -101,19 +102,79 @@ func ExtractSiteLinks(htmlBody string, base *url.URL) (pages []string, assets []
 	return pages, assets
 }
 
-// ProbeDecoySite подключается к указанному сайту-приманке и извлекает реальные страницы и ассеты.
+var (
+	_, probeCGNAT, _  = net.ParseCIDR("100.64.0.0/10")
+	_, probeThisNet, _ = net.ParseCIDR("0.0.0.0/8")
+	_, probeIETF, _   = net.ParseCIDR("192.0.0.0/24")
+	_, probeBench, _  = net.ParseCIDR("198.18.0.0/15")
+)
+
+func isProbePrivateIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, n := range []*net.IPNet{probeCGNAT, probeThisNet, probeIETF, probeBench} {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeDecoySite подключается к указанному сайту-приманке (с защитой от SSRF) и извлекает реальные страницы и ассеты.
 func ProbeDecoySite(ctx context.Context, targetURL string, insecureSkipVerify bool) (*SiteProbeResult, error) {
 	u, err := url.Parse(strings.TrimSpace(targetURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid target URL: %q", targetURL)
 	}
+	dialer := &net.Dialer{Timeout: 8 * time.Second}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: insecureSkipVerify,
+			MinVersion:         tls.VersionTLS12,
+		},
+		DialContext: func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isProbePrivateIP(ip) {
+					return nil, fmt.Errorf("blocked private target IP: %s", host)
+				}
+				return dialer.DialContext(dCtx, network, net.JoinHostPort(ip.String(), port))
+			}
+			addrs, err := net.DefaultResolver.LookupIPAddr(dCtx, host)
+			if err != nil || len(addrs) == 0 {
+				return nil, fmt.Errorf("dns lookup failed for %s", host)
+			}
+			for _, a := range addrs {
+				if !isProbePrivateIP(a.IP) {
+					return dialer.DialContext(dCtx, network, net.JoinHostPort(a.IP.String(), port))
+				}
+			}
+			return nil, fmt.Errorf("blocked private resolved host: %s", host)
+		},
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: insecureSkipVerify,
-				MinVersion:         tls.VersionTLS12,
-			},
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("blocked redirect scheme: %s", req.URL.Scheme)
+			}
+			return nil
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

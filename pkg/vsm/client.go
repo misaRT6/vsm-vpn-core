@@ -293,7 +293,7 @@ func (c *Client) maintainPool(ctx context.Context) {
 				needSave = true
 				continue
 			}
-			if time.Since(s.createdAt) > rotAge && len(healthy) >= 1 && s.sess.NumStreams() == 0 {
+			if time.Since(s.createdAt) > rotAge && len(healthy) >= 1 && (s.sess.NumStreams() == 0 || time.Since(s.createdAt) > rotAge*2) {
 				_ = s.sess.Close()
 				needSave = true
 				continue

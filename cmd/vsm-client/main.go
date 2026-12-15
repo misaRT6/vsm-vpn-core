@@ -106,7 +106,11 @@ func handleSocks5(conn net.Conn, client *vsm.Client) {
 }
 
 func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
-	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	bindIP := net.ParseIP("127.0.0.1")
+	if ta, ok := tcpCtrl.LocalAddr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsUnspecified() {
+		bindIP = ta.IP
+	}
+	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
 		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -114,8 +118,18 @@ func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
 	defer udpLn.Close()
 
 	laddr := udpLn.LocalAddr().(*net.UDPAddr)
-	rep := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}
-	binary.BigEndian.PutUint16(rep[8:10], uint16(laddr.Port))
+	var rep []byte
+	if ip4 := laddr.IP.To4(); ip4 != nil {
+		rep = make([]byte, 10)
+		rep[0], rep[3] = 0x05, 0x01
+		copy(rep[4:8], ip4)
+		binary.BigEndian.PutUint16(rep[8:10], uint16(laddr.Port))
+	} else {
+		rep = make([]byte, 22)
+		rep[0], rep[3] = 0x05, 0x04
+		copy(rep[4:20], laddr.IP.To16())
+		binary.BigEndian.PutUint16(rep[20:22], uint16(laddr.Port))
+	}
 	if _, err := tcpCtrl.Write(rep); err != nil {
 		return
 	}
@@ -148,9 +162,11 @@ func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
 		if err != nil {
 			return
 		}
-		if clientAddrPtr.Load() == nil && srcAddr != nil {
+		if cur := clientAddrPtr.Load(); cur == nil && srcAddr != nil {
 			cp := *srcAddr
 			clientAddrPtr.Store(&cp)
+		} else if cur != nil && srcAddr != nil && !cur.IP.Equal(srcAddr.IP) {
+			continue
 		}
 		if n < 10 || buf[2] != 0x00 {
 			continue
@@ -368,7 +384,9 @@ func handleHTTPProxy(conn net.Conn, client *vsm.Client) {
 		req.URL.Path = "/"
 	}
 	req.RequestURI = ""
+	req.Close = true
 	req.Header.Del("Proxy-Connection")
+	req.Header.Set("Connection", "close")
 
 	if err := req.Write(remote); err != nil {
 		_ = remote.Close()

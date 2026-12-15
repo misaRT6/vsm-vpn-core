@@ -54,6 +54,7 @@ type UserRegistry struct {
 
 func buildUserKeys(configs []UserConfig) ([]*UserKey, error) {
 	seen := make(map[string]struct{}, len(configs))
+	seenID := make(map[[8]byte]string, len(configs))
 	users := make([]*UserKey, 0, len(configs))
 	for _, u := range configs {
 		if u.Name == "" {
@@ -84,6 +85,10 @@ func buildUserKeys(configs []UserConfig) ([]*UserKey, error) {
 		copy(uk.PSK[:], pskBytes)
 		sum := sha256.Sum256(uk.PSK[:])
 		copy(uk.ID[:], sum[:8])
+		if prev, dupID := seenID[uk.ID]; dupID {
+			return nil, fmt.Errorf("duplicate psk/id between users %q and %q", prev, u.Name)
+		}
+		seenID[uk.ID] = u.Name
 		users = append(users, uk)
 	}
 	return users, nil
