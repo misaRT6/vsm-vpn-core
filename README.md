@@ -166,19 +166,15 @@ go test -v -count=1 ./...
 
 ```text
 ├── cmd/
-│   ├── rutwis-edge/         # Сервер VSM Edge + keygen + встроенная панель
-│   └── rutwis-client/       # CLI-клиент (SOCKS5 + HTTP)
+│   ├── rutwis-edge/    # Сервер VSM Edge + keygen + встроенная веб-панель
+│   └── rutwis-client/  # CLI-клиент (SOCKS5 + HTTP)
 ├── pkg/
-│   ├── proto/               # X25519 + ChaCha20-Poly1305, NonceCache O(1), AEADWSConn
-│   ├── camouflage/          # uTLS, SNI Frag, EcoCache, Auto/Custom/Rutwis, Site Probe
-│   ├── rutwisvpn/           # EdgeServer, Reverse-Proxy, ACL/SSRF, Live Sessions, Client Pool
-│   └── panel/               # Веб-панель VSM Control (scrypt, REST API, QR, ECDSA TLS, UI)
-├── e2e_test.go                      # E2E туннель + проброс обычного WS-чата
-├── tspu_sandbox_test.go             # Эмулятор ТСПУ/DPI + бенчмарк
-├── ja3_ja4_rutwis_audit_test.go     # Wire-аудит JA3/JA4 и заголовков
-├── byte_forensics_signature_test.go # Побайтовая криминалистика (3-байтные n-граммы)
-├── torture_adversarial_test.go      # Фаззинг, DoS, SSRF, квоты, Kick, Brute-force
-└── security_panel_test.go           # Тесты панели, подписок, QR и Hot-Reload
+│   ├── proto/          # X25519 + ChaCha20-Poly1305, NonceCache O(1), AEADWSConn
+│   ├── camouflage/     # uTLS, SNI Frag, EcoCache, Auto/Custom/Rutwis, Site Probe
+│   ├── rutwisvpn/      # EdgeServer, Reverse-Proxy, ACL/SSRF, Live Sessions, Client Pool
+│   └── panel/          # Веб-панель VSM Control (scrypt, REST API, QR, ECDSA TLS, UI)
+├── Dockerfile
+└── entrypoint.sh
 ```
 
 ---
