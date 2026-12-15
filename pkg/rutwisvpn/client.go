@@ -1,0 +1,405 @@
+package rutwisvpn
+
+import (
+	"context"
+	"crypto/ecdh"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+
+	"rutwis-vpn/pkg/camouflage"
+	"rutwis-vpn/pkg/proto"
+)
+
+type ClientConfig struct {
+	SocksListen     string            `json:"socksListen"`
+	HTTPListen      string            `json:"httpListen"`
+	PoolSize        int               `json:"poolSize"`
+	ServerPubHex    string            `json:"serverPubHex"`
+	UserPSKHex      string            `json:"userPskHex"`
+	RotationMinutes int               `json:"rotationMinutes"`
+	Camouflage      camouflage.Config `json:"camouflage"`
+}
+
+type ClientStats struct {
+	ActiveSlots int    `json:"activeSlots"`
+	TargetSlots int    `json:"targetSlots"`
+	Channel     string `json:"channel"`
+	VpnBytes    int64  `json:"vpnBytes"`
+}
+
+type poolSlot struct {
+	sess      *yamux.Session
+	createdAt time.Time
+}
+
+// Client — готовый встраиваемый транспортный клиент протокола Rutwis v2.
+// Поддерживает стандартный DialContext(ctx, network, addr) для интеграции в любое Go VPN-приложение.
+type Client struct {
+	cfg       ClientConfig
+	serverPub *ecdh.PublicKey
+	psk       [32]byte
+	userID    [8]byte
+	browser   *camouflage.BrowserEngine
+
+	mu        sync.RWMutex
+	slots     []*poolSlot
+	curVisit  *camouflage.SessionContext
+	vpnBytes  atomic.Int64
+	rrCounter atomic.Uint64
+	cancel    context.CancelFunc
+	closed    atomic.Bool
+}
+
+func NewClient(cfg ClientConfig) (*Client, error) {
+	pub, err := proto.ParseX25519Pub(cfg.ServerPubHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid serverPubHex: %w", err)
+	}
+	psk, uid, err := proto.ParseUserPSK(cfg.UserPSKHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid userPskHex: %w", err)
+	}
+	br, err := camouflage.NewBrowserEngine(cfg.Camouflage)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.PoolSize <= 0 {
+		cfg.PoolSize = 3
+	}
+	if cfg.RotationMinutes <= 0 {
+		cfg.RotationMinutes = 35
+	}
+	return &Client{
+		cfg:       cfg,
+		serverPub: pub,
+		psk:       psk,
+		userID:    uid,
+		browser:   br,
+	}, nil
+}
+
+func (c *Client) SetRawDialer(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	c.browser.SetRawDialer(fn)
+}
+
+func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
+	ws, err := c.browser.DialWSS(ctx, visit)
+	if err != nil {
+		return nil, err
+	}
+
+	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.ServerTimeMs)
+	if err != nil {
+		_ = ws.Close()
+		return nil, err
+	}
+	ephPub := pkt[:proto.EphPubSize]
+
+	_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := ws.WriteMessage(websocket.BinaryMessage, pkt); err != nil {
+		_ = ws.Close()
+		return nil, err
+	}
+	_ = ws.SetWriteDeadline(time.Time{})
+
+	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+	mt, ackData, err := ws.ReadMessage()
+	_ = ws.SetReadDeadline(time.Time{})
+	if err != nil || mt != websocket.BinaryMessage {
+		_ = ws.Close()
+		return nil, errors.New("handshake failed or unexpected response")
+	}
+
+	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce)
+	if err != nil {
+		_ = ws.Close()
+		return nil, err
+	}
+
+	aeadConn := proto.NewAEADWSConn(ws, true, keys)
+	ymCfg := yamux.DefaultConfig()
+	// Редкий fallback keepalive; основной шум/keepalive делает рандомный jitter в AEADWSConn
+	ymCfg.EnableKeepAlive = true
+	ymCfg.KeepAliveInterval = 47 * time.Second
+	ymCfg.ConnectionWriteTimeout = 30 * time.Second
+	ymCfg.MaxStreamWindowSize = 4 * 1024 * 1024
+	ymCfg.LogOutput = io.Discard
+
+	ymSess, err := yamux.Client(aeadConn, ymCfg)
+	if err != nil {
+		_ = aeadConn.Close()
+		return nil, err
+	}
+	return &poolSlot{sess: ymSess, createdAt: time.Now()}, nil
+}
+
+func (c *Client) Start(parentCtx context.Context) error {
+	runCtx, cancel := context.WithCancel(parentCtx)
+	c.cancel = cancel
+
+	timeout := time.Duration(c.cfg.Camouflage.HandshakeTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	initCtx, initCancel := context.WithTimeout(runCtx, timeout)
+	defer initCancel()
+
+	log.Printf("[rutwis-client] эмулируем заход на сайт (лимит %v)...", timeout)
+	visit, err := c.browser.EmulateVisit(initCtx)
+	if err != nil {
+		cancel()
+		return err
+	}
+	log.Printf("[rutwis-client] выбран живой канал #%s (сегментов для кэша: %d)", visit.Channel, len(visit.SegmentURLs))
+
+	c.mu.Lock()
+	c.curVisit = visit
+	c.mu.Unlock()
+
+	var wg sync.WaitGroup
+	var slotsMu sync.Mutex
+	var created []*poolSlot
+	var firstErr error
+
+	for i := 0; i < c.cfg.PoolSize; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx > 0 {
+				camouflage.SleepJitter(initCtx, 60*idx, 180*idx)
+			}
+			slot, err := c.dialOneTunnel(initCtx, visit)
+			slotsMu.Lock()
+			defer slotsMu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			created = append(created, slot)
+		}(i)
+	}
+	wg.Wait()
+
+	if len(created) == 0 {
+		cancel()
+		return fmt.Errorf("failed to open any tunnel: %w", firstErr)
+	}
+
+	c.mu.Lock()
+	c.slots = created
+	c.mu.Unlock()
+
+	log.Printf("[rutwis-client] поднято %d/%d скоростных потоков на #%s", len(created), c.cfg.PoolSize, visit.Channel)
+
+	go c.maintainPool(runCtx)
+	go c.browser.RunEcoCache(runCtx, c.getVisit, &c.vpnBytes)
+	return nil
+}
+
+func (c *Client) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.mu.Lock()
+	slots := c.slots
+	c.slots = nil
+	c.mu.Unlock()
+	for _, s := range slots {
+		_ = s.sess.Close()
+	}
+	return nil
+}
+
+func (c *Client) Stats() ClientStats {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	active := 0
+	for _, s := range c.slots {
+		if !s.sess.IsClosed() {
+			active++
+		}
+	}
+	ch := ""
+	if c.curVisit != nil {
+		ch = c.curVisit.Channel
+	}
+	return ClientStats{
+		ActiveSlots: active,
+		TargetSlots: c.cfg.PoolSize,
+		Channel:     ch,
+		VpnBytes:    c.vpnBytes.Load(),
+	}
+}
+
+func (c *Client) getVisit() *camouflage.SessionContext {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.curVisit
+}
+
+func (c *Client) maintainPool(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	rotAge := time.Duration(c.cfg.RotationMinutes) * time.Minute
+	nextVisitRefresh := time.Now().Add(15 * time.Minute)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if time.Now().After(nextVisitRefresh) {
+			nextVisitRefresh = time.Now().Add(time.Duration(12+int(time.Now().Unix()%10)) * time.Minute)
+			rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			if v, err := c.browser.EmulateVisit(rCtx); err == nil {
+				c.mu.Lock()
+				c.curVisit = v
+				c.mu.Unlock()
+				log.Printf("[rutwis-client] фоновый переход на канал #%s", v.Channel)
+			}
+			cancel()
+		}
+
+		c.mu.RLock()
+		current := append([]*poolSlot(nil), c.slots...)
+		visit := c.curVisit
+		c.mu.RUnlock()
+
+		var healthy []*poolSlot
+		needSave := false
+		for _, s := range current {
+			if s.sess.IsClosed() {
+				needSave = true
+				continue
+			}
+			if time.Since(s.createdAt) > rotAge && len(healthy) >= 1 && s.sess.NumStreams() == 0 {
+				_ = s.sess.Close()
+				needSave = true
+				continue
+			}
+			healthy = append(healthy, s)
+		}
+
+		if len(healthy) < c.cfg.PoolSize && visit != nil && !c.closed.Load() {
+			deficit := c.cfg.PoolSize - len(healthy)
+			for i := 0; i < deficit; i++ {
+				if ctx.Err() != nil {
+					break
+				}
+				dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				slot, err := c.dialOneTunnel(dCtx, visit)
+				cancel()
+				if err == nil {
+					healthy = append(healthy, slot)
+					needSave = true
+				}
+			}
+		}
+
+		if needSave {
+			c.mu.Lock()
+			if !c.closed.Load() {
+				c.slots = healthy
+			}
+			c.mu.Unlock()
+		}
+	}
+}
+
+type countingConn struct {
+	net.Conn
+	counter *atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.counter.Add(int64(n))
+	}
+	return n, err
+}
+
+// OpenTargetStream открывает TCP или UDP поток через наименее нагруженный слот пула.
+func (c *Client) OpenTargetStream(cmd byte, host string, port uint16) (net.Conn, error) {
+	if c.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	c.mu.RLock()
+	slots := c.slots
+	c.mu.RUnlock()
+
+	if len(slots) == 0 {
+		return nil, errors.New("no active tunnel slots")
+	}
+
+	startIdx := int(c.rrCounter.Add(1) % uint64(len(slots)))
+	var chosen *poolSlot
+	bestLoad := 1 << 30
+	for i := 0; i < len(slots); i++ {
+		s := slots[(startIdx+i)%len(slots)]
+		if s.sess.IsClosed() {
+			continue
+		}
+		streams := s.sess.NumStreams()
+		if streams < bestLoad {
+			bestLoad = streams
+			chosen = s
+		}
+	}
+	if chosen == nil {
+		return nil, errors.New("all tunnel slots closed")
+	}
+
+	stream, err := chosen.sess.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	if err := proto.WriteStreamHeader(stream, cmd, host, port); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	return &countingConn{Conn: stream, counter: &c.vpnBytes}, nil
+}
+
+// DialContext — стандартный интерфейс net.Dialer для прямого встраивания в сторонние VPN-клиенты.
+func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, fmt.Errorf("invalid port: %s", portStr)
+	}
+	var cmd byte = proto.CmdTCP
+	if network == "udp" || network == "udp4" || network == "udp6" {
+		cmd = proto.CmdUDP
+	}
+	return c.OpenTargetStream(cmd, host, uint16(portNum))
+}

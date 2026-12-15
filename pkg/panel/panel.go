@@ -1,0 +1,1043 @@
+package panel
+
+import (
+	"context"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+
+	"rutwis-vpn/pkg/camouflage"
+	"rutwis-vpn/pkg/proto"
+	"rutwis-vpn/pkg/rutwisvpn"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+const cookieName = "vsm_panel_session"
+
+type Panel struct {
+	edge        *rutwisvpn.EdgeServer
+	configPath  string
+	mu          sync.Mutex
+	sessionKey  []byte
+	limiter     *loginLimiter
+	basePath    string
+	staticFS    http.Handler
+}
+
+// New создаёт контроллер веб-панели управления VSM (3x-ui style).
+func New(edge *rutwisvpn.EdgeServer, configPath string) (*Panel, error) {
+	cfg := edge.Config()
+	basePath := strings.TrimRight(strings.TrimSpace(cfg.Panel.BasePath), "/")
+	if basePath != "" && !strings.HasPrefix(basePath, "/") {
+		basePath = "/" + basePath
+	}
+
+	secKeyHex := strings.TrimSpace(cfg.Panel.SessionKey)
+	if secKeyHex == "" {
+		secKeyHex = GenerateRandomHex(32)
+		cfg.Panel.SessionKey = secKeyHex
+		_ = edge.UpdateConfig(cfg)
+	}
+
+	// Если учётка не задана — создаём дефолтную admin / admin (рекомендуется сменить в Settings)
+	if cfg.Panel.Username == "" {
+		cfg.Panel.Username = "admin"
+	}
+	if cfg.Panel.PasswordHash == "" {
+		h, err := HashPassword("admin")
+		if err != nil {
+			return nil, err
+		}
+		cfg.Panel.PasswordHash = h
+		_ = edge.UpdateConfig(cfg)
+	}
+
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		return nil, err
+	}
+
+	p := &Panel{
+		edge:       edge,
+		configPath: configPath,
+		sessionKey: []byte(secKeyHex),
+		limiter:    newLoginLimiter(),
+		basePath:   basePath,
+		staticFS:   http.FileServer(http.FS(sub)),
+	}
+	return p, nil
+}
+
+func (p *Panel) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// Публичный эндпоинт подписки (Base64 vsm:// ссылка для Sherme VPN Windows & Android)
+	mux.HandleFunc("/sub/", p.handleSubscription)
+
+	// Авторизация панели
+	mux.HandleFunc("/api/login", p.handleLogin)
+	mux.HandleFunc("/api/logout", p.handleLogout)
+	mux.HandleFunc("/api/me", p.requireAuth(p.handleMe))
+
+	// Телеметрия и живые сессии (Kick)
+	mux.HandleFunc("/api/stats", p.requireAuth(p.handleStats))
+	mux.HandleFunc("/api/sessions", p.requireAuth(p.handleSessions))
+	mux.HandleFunc("/api/sessions/", p.requireAuth(p.handleSessionByID))
+
+	// Пользователи (CRUD + bulk + reset-all + export + reset + config/QR)
+	mux.HandleFunc("/api/users", p.requireAuth(p.handleUsers))
+	mux.HandleFunc("/api/users/bulk", p.requireAuth(p.handleUsersBulk))
+	mux.HandleFunc("/api/users/reset-all", p.requireAuth(p.handleUsersResetAll))
+	mux.HandleFunc("/api/users/export-uris", p.requireAuth(p.handleUsersExportURIs))
+	mux.HandleFunc("/api/users/", p.requireAuth(p.handleUserByName))
+
+	// Camouflage Studio (универсальная маскировка под любой сайт + live probe)
+	mux.HandleFunc("/api/camouflage", p.requireAuth(p.handleCamouflage))
+	mux.HandleFunc("/api/camouflage/probe", p.requireAuth(p.handleCamouflageProbe))
+
+	// Протокол, Yamux, Anti-DPI & Client Defaults
+	mux.HandleFunc("/api/transport", p.requireAuth(p.handleTransport))
+
+	// Настройки сервера, ACL, Anti-Probe & TLS
+	mux.HandleFunc("/api/settings", p.requireAuth(p.handleSettings))
+	mux.HandleFunc("/api/tls/info", p.requireAuth(p.handleTLSInfo))
+	mux.HandleFunc("/api/tls/generate", p.requireAuth(p.handleTLSGenerate))
+
+	// Живые логи
+	mux.HandleFunc("/api/logs", p.requireAuth(p.handleLogs))
+
+	// Бэкап/восстановление и смена пароля
+	mux.HandleFunc("/api/backup", p.requireAuth(p.handleBackup))
+	mux.HandleFunc("/api/credentials", p.requireAuth(p.handleCredentials))
+
+	// Статика SPA
+	mux.Handle("/", p.staticFS)
+
+	if p.basePath != "" {
+		return http.StripPrefix(p.basePath, mux)
+	}
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func reqIP(r *http.Request) string {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return h
+}
+
+func (p *Panel) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie(cookieName)
+		if err != nil || ck.Value == "" {
+			writeErr(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if _, ok := verifySessionToken(ck.Value, p.sessionKey); !ok {
+			writeErr(w, http.StatusUnauthorized, "session expired")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (p *Panel) saveConfigLocked(cfg rutwisvpn.ServerConfig) error {
+	// Сохраняем текущий накопленный трафик пользователей в конфиг при записи на диск
+	stats := p.edge.UserStatsSnapshot()
+	for i := range cfg.Users {
+		if st, ok := stats[cfg.Users[i].Name]; ok {
+			cfg.Users[i].TrafficUsedBytes = st.BytesUp + st.BytesDown
+		}
+	}
+	if err := p.edge.UpdateConfig(cfg); err != nil {
+		return err
+	}
+	if p.configPath == "" {
+		return nil
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := p.configPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p.configPath)
+}
+
+func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ip := reqIP(r)
+	if p.limiter.IsBlocked(ip) {
+		p.edge.AddLog("SEC", "PANEL", ip, "", "Blocked panel login attempt (brute-force lockout)")
+		writeErr(w, http.StatusTooManyRequests, "too many failed attempts, try again in 5 minutes")
+		return
+	}
+
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cfg := p.edge.Config()
+	if body.Username != cfg.Panel.Username || !VerifyPassword(body.Password, cfg.Panel.PasswordHash) {
+		p.limiter.RecordFail(ip)
+		p.edge.AddLog("SEC", "PANEL", ip, body.Username, "Failed panel login")
+		writeErr(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+
+	p.limiter.RecordSuccess(ip)
+	tok := signSessionToken(body.Username, p.sessionKey, time.Now().Add(sessionTTL).Unix())
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+	p.edge.AddLog("INFO", "PANEL", ip, body.Username, "Admin signed in")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": body.Username})
+}
+
+func (p *Panel) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (p *Panel) handleMe(w http.ResponseWriter, r *http.Request) {
+	cfg := p.edge.Config()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username":     cfg.Panel.Username,
+		"publicDomain": cfg.PublicDomain,
+		"listenAddr":   cfg.ListenAddr,
+	})
+}
+
+func (p *Panel) handleStats(w http.ResponseWriter, r *http.Request) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	cfg := p.edge.Config()
+	tel := p.edge.Telemetry()
+
+	enabledUsers := 0
+	for _, u := range cfg.Users {
+		if u.Enabled == nil || *u.Enabled {
+			enabledUsers++
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"telemetry": tel,
+		"system": map[string]any{
+			"os":           runtime.GOOS,
+			"arch":         runtime.GOARCH,
+			"goVersion":    runtime.Version(),
+			"cpuCores":     runtime.NumCPU(),
+			"goroutines":   runtime.NumGoroutine(),
+			"memAllocMB":   float64(ms.Alloc) / (1024 * 1024),
+			"memSysMB":     float64(ms.Sys) / (1024 * 1024),
+			"totalUsers":   len(cfg.Users),
+			"enabledUsers": enabledUsers,
+			"decoyTarget":  cfg.RelayUpstream,
+			"wsPathPrefix": cfg.WSPathPrefix,
+			"camoMode":     defaultStr(cfg.Camouflage.Mode, "rutwis"),
+		},
+	})
+}
+
+func defaultStr(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
+}
+
+func (p *Panel) buildUserVSMURI(cfg rutwisvpn.ServerConfig, u proto.UserConfig, r *http.Request) string {
+	hostPort := strings.TrimSpace(cfg.PublicDomain)
+	if hostPort == "" {
+		if r != nil && r.Host != "" {
+			h, _, err := net.SplitHostPort(r.Host)
+			if err == nil {
+				hostPort = h
+			} else {
+				hostPort = r.Host
+			}
+		} else {
+			hostPort = "your-domain.com"
+		}
+		_, listenPort, err := net.SplitHostPort(cfg.ListenAddr)
+		if err == nil && listenPort != "" && listenPort != "443" {
+			hostPort = net.JoinHostPort(hostPort, listenPort)
+		} else {
+			hostPort = net.JoinHostPort(hostPort, "443")
+		}
+	} else if !strings.Contains(hostPort, ":") {
+		hostPort = net.JoinHostPort(hostPort, "443")
+	}
+
+	sniHost, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		sniHost = hostPort
+	}
+
+	q := url.Values{}
+	q.Set("pub", cfg.ServerPubHex)
+	q.Set("sni", sniHost)
+	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
+		q.Set("wsPath", cfg.WSPathPrefix)
+	}
+	if cfg.Camouflage.Mode != "" && cfg.Camouflage.Mode != "rutwis" {
+		q.Set("camoMode", cfg.Camouflage.Mode)
+	}
+	if cfg.Camouflage.SelectionStrategy != "" {
+		q.Set("strategy", cfg.Camouflage.SelectionStrategy)
+	}
+	return fmt.Sprintf("vsm://%s@%s?%s#%s", u.PSKHex, hostPort, q.Encode(), url.PathEscape("VSM-"+u.Name))
+}
+
+func (p *Panel) buildUserClientJSON(cfg rutwisvpn.ServerConfig, u proto.UserConfig, r *http.Request) rutwisvpn.ClientConfig {
+	host := strings.TrimSpace(cfg.PublicDomain)
+	if host == "" {
+		if r != nil && r.Host != "" {
+			if h, _, err := net.SplitHostPort(r.Host); err == nil {
+				host = h
+			} else {
+				host = r.Host
+			}
+		} else {
+			host = "your-domain.com"
+		}
+	}
+	baseURL := host
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		baseURL = "https://" + baseURL
+	}
+	prof := cfg.Camouflage
+	if prof.WSPath == "" && cfg.WSPathPrefix != "" {
+		prof.WSPath = cfg.WSPathPrefix
+	}
+	cd := cfg.ClientDefaults
+	poolSize := cd.PoolSize
+	if poolSize <= 0 {
+		poolSize = 4
+	}
+	rotMin := cd.RotationMinutes
+	if rotMin <= 0 {
+		rotMin = 45
+	}
+	doh := cd.DoHServer
+	if doh == "" {
+		doh = "https://1.1.1.1/dns-query"
+	}
+	frag := cd.TLSFragment
+	if frag.LengthMin <= 0 {
+		frag = camouflage.TLSFragConfig{Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 4, IntervalMaxMs: 12}
+	}
+	eco := cd.EcoCache
+	if eco.MinIntervalSec <= 0 {
+		eco = camouflage.EcoCacheConfig{Enabled: true, MinIntervalSec: 35, MaxIntervalSec: 95, MaxRatioPct: 3.0}
+	}
+	return rutwisvpn.ClientConfig{
+		SocksListen:     "127.0.0.1:10808",
+		HTTPListen:      "127.0.0.1:10809",
+		PoolSize:        poolSize,
+		ServerPubHex:    cfg.ServerPubHex,
+		UserPSKHex:      u.PSKHex,
+		RotationMinutes: rotMin,
+		Camouflage: camouflage.Config{
+			BaseURL:             baseURL,
+			EdgeIP:              cd.EdgeIP,
+			DoHServer:           doh,
+			HandshakeTimeoutSec: 20,
+			UserAgent:           camouflage.DefaultUA,
+			UTLSFingerprint:     defaultStr(cd.UTLSFingerprint, "chrome"),
+			FallbackChannels:    []string{"general", "live", "news"},
+			TLSFragment:         frag,
+			EcoCache:            eco,
+			Profile:             prof,
+		},
+	}
+}
+
+func (p *Panel) handleUsers(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := p.edge.Config()
+		stats := p.edge.UserStatsSnapshot()
+		type userRow struct {
+			proto.UserConfig
+			ActiveSessions int64  `json:"activeSessions"`
+			BytesUp        int64  `json:"bytesUp"`
+			BytesDown      int64  `json:"bytesDown"`
+			LastSeen       int64  `json:"lastSeen"`
+			LastIP         string `json:"lastIp"`
+			VSMURI         string `json:"vsmUri"`
+			SubPath        string `json:"subPath"`
+		}
+		rows := make([]userRow, 0, len(cfg.Users))
+		for _, u := range cfg.Users {
+			st := stats[u.Name]
+			if u.Enabled == nil {
+				u.Enabled = proto.BoolPtr(true)
+			}
+			subPath := ""
+			if u.SubToken != "" {
+				subPath = p.basePath + "/sub/" + u.SubToken
+			}
+			rows = append(rows, userRow{
+				UserConfig:     u,
+				ActiveSessions: st.ActiveSessions,
+				BytesUp:        st.BytesUp,
+				BytesDown:      st.BytesDown,
+				LastSeen:       st.LastSeen,
+				LastIP:         st.LastIP,
+				VSMURI:         p.buildUserVSMURI(cfg, u, r),
+				SubPath:        subPath,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"users": rows})
+
+	case http.MethodPost:
+		var req proto.UserConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		if req.Name == "" || strings.ContainsAny(req.Name, "/\\?&# ") {
+			writeErr(w, http.StatusBadRequest, "invalid client name (no spaces or slashes)")
+			return
+		}
+		if req.PSKHex == "" {
+			psk, err := proto.GenerateUserPSKHex()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			req.PSKHex = psk
+		}
+		if req.SubToken == "" {
+			req.SubToken = GenerateRandomHex(16)
+		}
+		if req.Enabled == nil {
+			req.Enabled = proto.BoolPtr(true)
+		}
+
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cfg := p.edge.Config()
+		cfg.Users = append(cfg.Users, req)
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), req.Name, "Created VPN client")
+		writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "user": req})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/users/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeErr(w, http.StatusBadRequest, "missing username")
+		return
+	}
+	name, _ := url.PathUnescape(parts[0])
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	if action == "reset" && r.Method == http.MethodPost {
+		p.edge.ResetUserTraffic(name)
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), name, "Reset client traffic counters")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
+	if action == "config" && r.Method == http.MethodGet {
+		cfg := p.edge.Config()
+		for _, u := range cfg.Users {
+			if u.Name == name {
+				vsmURI := p.buildUserVSMURI(cfg, u, r)
+				qrDataURL := ""
+				if pngBytes, err := qrcode.Encode(vsmURI, qrcode.Medium, 220); err == nil {
+					qrDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"vsmUri":     vsmURI,
+					"qrDataUrl":  qrDataURL,
+					"clientJson": p.buildUserClientJSON(cfg, u, r),
+					"subPath":    p.basePath + "/sub/" + u.SubToken,
+				})
+				return
+			}
+		}
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cfg := p.edge.Config()
+	idx := -1
+	for i, u := range cfg.Users {
+		if u.Name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
+		var req proto.UserConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		existing := cfg.Users[idx]
+		if req.Name != "" {
+			existing.Name = strings.TrimSpace(req.Name)
+		}
+		if req.PSKHex != "" {
+			existing.PSKHex = req.PSKHex
+		}
+		if req.Enabled != nil {
+			existing.Enabled = req.Enabled
+		}
+		existing.TrafficLimitBytes = req.TrafficLimitBytes
+		existing.ExpiresAt = req.ExpiresAt
+		existing.MaxSessions = req.MaxSessions
+		existing.Note = req.Note
+		if existing.SubToken == "" {
+			existing.SubToken = GenerateRandomHex(16)
+		}
+		cfg.Users[idx] = existing
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), existing.Name, "Updated VPN client")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": existing})
+
+	case http.MethodDelete:
+		cfg.Users = append(cfg.Users[:idx], cfg.Users[idx+1:]...)
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("WARN", "PANEL", reqIP(r), name, "Deleted VPN client")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleCamouflage(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := p.edge.Config()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"relayUpstream": cfg.RelayUpstream,
+			"wsPathPrefix":  cfg.WSPathPrefix,
+			"profile":       cfg.Camouflage,
+		})
+
+	case http.MethodPut:
+		var req struct {
+			RelayUpstream string                 `json:"relayUpstream"`
+			WSPathPrefix  string                 `json:"wsPathPrefix"`
+			Profile       camouflage.SiteProfile `json:"profile"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cfg := p.edge.Config()
+		if strings.TrimSpace(req.RelayUpstream) != "" {
+			cfg.RelayUpstream = strings.TrimSpace(req.RelayUpstream)
+		}
+		if strings.TrimSpace(req.WSPathPrefix) != "" {
+			cfg.WSPathPrefix = strings.TrimSpace(req.WSPathPrefix)
+		}
+		cfg.Camouflage = req.Profile
+		if cfg.Camouflage.WSPath == "" {
+			cfg.Camouflage.WSPath = cfg.WSPathPrefix
+		}
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), "", fmt.Sprintf("Updated camouflage profile (mode=%s, decoy=%s, ws=%s)", cfg.Camouflage.Mode, cfg.RelayUpstream, cfg.WSPathPrefix))
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleCamouflageProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		TargetURL          string `json:"targetUrl"`
+		InsecureSkipVerify bool   `json:"insecureSkipVerify"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	res, err := camouflage.ProbeDecoySite(ctx, req.TargetURL, req.InsecureSkipVerify)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := p.edge.Config()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"listenAddr":      cfg.ListenAddr,
+			"publicDomain":    cfg.PublicDomain,
+			"serverPubHex":    cfg.ServerPubHex,
+			"allowPrivate":    cfg.AllowPrivate,
+			"blockedDomains":  cfg.BlockedDomains,
+			"blockedCidrs":    cfg.BlockedCIDRs,
+			"blockedPorts":    cfg.BlockedPorts,
+			"rateLimitPerMin": cfg.RateLimitPerMin,
+			"tlsCertFile":     cfg.TLSCertFile,
+			"tlsKeyFile":      cfg.TLSKeyFile,
+			"panelListenAddr": cfg.Panel.ListenAddr,
+			"panelBasePath":   cfg.Panel.BasePath,
+		})
+
+	case http.MethodPut:
+		var req struct {
+			PublicDomain    string   `json:"publicDomain"`
+			AllowPrivate    bool     `json:"allowPrivate"`
+			BlockedDomains  []string `json:"blockedDomains"`
+			BlockedCIDRs    []string `json:"blockedCidrs"`
+			BlockedPorts    []uint16 `json:"blockedPorts"`
+			RateLimitPerMin int      `json:"rateLimitPerMin"`
+			TLSCertFile     string   `json:"tlsCertFile"`
+			TLSKeyFile      string   `json:"tlsKeyFile"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cfg := p.edge.Config()
+		cfg.PublicDomain = strings.TrimSpace(req.PublicDomain)
+		cfg.AllowPrivate = req.AllowPrivate
+		cfg.BlockedDomains = req.BlockedDomains
+		cfg.BlockedCIDRs = req.BlockedCIDRs
+		cfg.BlockedPorts = req.BlockedPorts
+		if req.RateLimitPerMin > 0 {
+			cfg.RateLimitPerMin = req.RateLimitPerMin
+		}
+		cfg.TLSCertFile = strings.TrimSpace(req.TLSCertFile)
+		cfg.TLSKeyFile = strings.TrimSpace(req.TLSKeyFile)
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), "", "Updated server security & routing settings")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleSessions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": p.edge.ActiveSessionsList(),
+	})
+}
+
+func (p *Panel) handleSessionByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/sessions/"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	if !p.edge.KickSession(id) {
+		writeErr(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (p *Panel) handleUsersBulk(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Prefix            string `json:"prefix"`
+		Count             int    `json:"count"`
+		TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
+		ExpiresAt         int64  `json:"expires_at"`
+		MaxSessions       int    `json:"max_sessions"`
+		Note              string `json:"note"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	req.Prefix = strings.TrimSpace(req.Prefix)
+	if req.Prefix == "" {
+		req.Prefix = "user"
+	}
+	if req.Count < 1 || req.Count > 100 {
+		writeErr(w, http.StatusBadRequest, "count must be 1..100")
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cfg := p.edge.Config()
+	existing := make(map[string]bool, len(cfg.Users))
+	for _, u := range cfg.Users {
+		existing[u.Name] = true
+	}
+
+	created := 0
+	for i := 1; created < req.Count && i < 10000; i++ {
+		name := fmt.Sprintf("%s_%d", req.Prefix, i)
+		if existing[name] {
+			continue
+		}
+		psk, err := proto.GenerateUserPSKHex()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		cfg.Users = append(cfg.Users, proto.UserConfig{
+			Name:              name,
+			PSKHex:            psk,
+			Enabled:           proto.BoolPtr(true),
+			TrafficLimitBytes: req.TrafficLimitBytes,
+			ExpiresAt:         req.ExpiresAt,
+			MaxSessions:       req.MaxSessions,
+			Note:              req.Note,
+			SubToken:          GenerateRandomHex(16),
+		})
+		existing[name] = true
+		created++
+	}
+	if err := p.saveConfigLocked(cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p.edge.AddLog("INFO", "PANEL", reqIP(r), "", fmt.Sprintf("Bulk created %d VPN clients (prefix=%s)", created, req.Prefix))
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "created": created})
+}
+
+func (p *Panel) handleUsersResetAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	p.edge.ResetAllTraffic()
+	p.edge.AddLog("WARN", "PANEL", reqIP(r), "", "Reset traffic counters for ALL clients")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (p *Panel) handleUsersExportURIs(w http.ResponseWriter, r *http.Request) {
+	cfg := p.edge.Config()
+	var uris []string
+	for _, u := range cfg.Users {
+		if u.Enabled != nil && !*u.Enabled {
+			continue
+		}
+		uris = append(uris, p.buildUserVSMURI(cfg, u, r))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count": len(uris),
+		"uris":  strings.Join(uris, "\n"),
+	})
+}
+
+func (p *Panel) handleTransport(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := p.edge.Config()
+		tr := cfg.Transport
+		if tr.MaxStreamsPerSession <= 0 {
+			tr.MaxStreamsPerSession = rutwisvpn.MaxStreamsPerSession
+		}
+		if tr.YamuxKeepAliveSec <= 0 {
+			tr.YamuxKeepAliveSec = 47
+		}
+		if tr.YamuxWindowMB <= 0 {
+			tr.YamuxWindowMB = 4
+		}
+		if tr.HandshakeTimeoutSec <= 0 {
+			tr.HandshakeTimeoutSec = 15
+		}
+		if tr.UDPSessionTimeoutSec <= 0 {
+			tr.UDPSessionTimeoutSec = 90
+		}
+		cd := cfg.ClientDefaults
+		if cd.UTLSFingerprint == "" {
+			cd.UTLSFingerprint = "chrome"
+		}
+		if cd.PoolSize <= 0 {
+			cd.PoolSize = 4
+		}
+		if cd.RotationMinutes <= 0 {
+			cd.RotationMinutes = 45
+		}
+		if cd.DoHServer == "" {
+			cd.DoHServer = "https://1.1.1.1/dns-query"
+		}
+		if cd.TLSFragment.LengthMin <= 0 {
+			cd.TLSFragment = camouflage.TLSFragConfig{Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 4, IntervalMaxMs: 12}
+		}
+		if cd.EcoCache.MinIntervalSec <= 0 {
+			cd.EcoCache = camouflage.EcoCacheConfig{Enabled: true, MinIntervalSec: 35, MaxIntervalSec: 95, MaxRatioPct: 3.0}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"transport":      tr,
+			"clientDefaults": cd,
+		})
+
+	case http.MethodPut:
+		var req struct {
+			Transport      rutwisvpn.TransportTuning       `json:"transport"`
+			ClientDefaults rutwisvpn.ClientProfileDefaults `json:"clientDefaults"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cfg := p.edge.Config()
+		cfg.Transport = req.Transport
+		cfg.ClientDefaults = req.ClientDefaults
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("INFO", "PANEL", reqIP(r), "", "Updated transport & Anti-DPI tuning (Hot-Reload)")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleTLSInfo(w http.ResponseWriter, r *http.Request) {
+	cfg := p.edge.Config()
+	writeJSON(w, http.StatusOK, InspectCert(cfg.TLSCertFile, cfg.TLSKeyFile))
+}
+
+func (p *Panel) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Domains   []string `json:"domains"`
+		CertPath  string   `json:"certPath"`
+		KeyPath   string   `json:"keyPath"`
+		ValidDays int      `json:"validDays"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if strings.TrimSpace(req.CertPath) == "" {
+		req.CertPath = "configs/vsm-cert.pem"
+	}
+	if strings.TrimSpace(req.KeyPath) == "" {
+		req.KeyPath = "configs/vsm-key.pem"
+	}
+	info, err := GenerateSelfSignedCert(req.Domains, req.CertPath, req.KeyPath, req.ValidDays)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.mu.Lock()
+	cfg := p.edge.Config()
+	cfg.TLSCertFile = req.CertPath
+	cfg.TLSKeyFile = req.KeyPath
+	_ = p.saveConfigLocked(cfg)
+	p.mu.Unlock()
+	p.edge.AddLog("INFO", "PANEL", reqIP(r), "", fmt.Sprintf("Generated ECDSA TLS cert (%s, %dd)", info.Subject, info.DaysLeft))
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (p *Panel) handleLogs(w http.ResponseWriter, r *http.Request) {
+	level := r.URL.Query().Get("level")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"logs": p.edge.Logs(250, level),
+	})
+}
+
+func (p *Panel) handleBackup(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := p.edge.Config()
+		w.Header().Set("Content-Disposition", `attachment; filename="vsm-server-backup.json"`)
+		writeJSON(w, http.StatusOK, cfg)
+
+	case http.MethodPost:
+		var imported rutwisvpn.ServerConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&imported); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid backup json")
+			return
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		cur := p.edge.Config()
+		// Сохраняем текущие крипто-ключи сервера и сессию панели, если в бэкапе пусто
+		if imported.ServerPrivHex == "" {
+			imported.ServerPrivHex = cur.ServerPrivHex
+			imported.ServerPubHex = cur.ServerPubHex
+		}
+		if imported.Panel.PasswordHash == "" {
+			imported.Panel = cur.Panel
+		}
+		if err := p.saveConfigLocked(imported); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.edge.AddLog("WARN", "PANEL", reqIP(r), "", "Restored configuration from backup")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (p *Panel) handleCredentials(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewUsername     string `json:"newUsername"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cfg := p.edge.Config()
+	if !VerifyPassword(req.CurrentPassword, cfg.Panel.PasswordHash) {
+		writeErr(w, http.StatusUnauthorized, "current password is incorrect")
+		return
+	}
+	if strings.TrimSpace(req.NewUsername) != "" {
+		cfg.Panel.Username = strings.TrimSpace(req.NewUsername)
+	}
+	if req.NewPassword != "" {
+		h, err := HashPassword(req.NewPassword)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg.Panel.PasswordHash = h
+	}
+	if err := p.saveConfigLocked(cfg); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.edge.AddLog("WARN", "PANEL", reqIP(r), cfg.Panel.Username, "Updated panel admin credentials")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/sub/"))
+	if token == "" {
+		http.NotFound(w, r)
+		return
+	}
+	cfg := p.edge.Config()
+	for _, u := range cfg.Users {
+		if u.SubToken != "" && u.SubToken == token {
+			if u.Enabled != nil && !*u.Enabled {
+				http.Error(w, "subscription disabled", http.StatusForbidden)
+				return
+			}
+			uri := p.buildUserVSMURI(cfg, u, r)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Profile-Title", base64.StdEncoding.EncodeToString([]byte("VSM-"+u.Name)))
+			w.Header().Set("Subscription-Userinfo", fmt.Sprintf("upload=0; download=%d; total=%d; expire=%d", u.TrafficUsedBytes, u.TrafficLimitBytes, u.ExpiresAt))
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(uri + "\n"))))
+			return
+		}
+	}
+	http.NotFound(w, r)
+}

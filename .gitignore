@@ -1,0 +1,20 @@
+# Скомпилированные бинарники
+bin/
+*.exe
+*.out
+
+# Секретные конфиги, ключи и TLS-сертификаты (НИКОГДА не коммитить в публичный репозиторий!)
+configs/server.json
+configs/client.json
+configs/*.pem
+configs/*.key
+configs/*.crt
+*.pem
+*.key
+
+# Временные файлы и IDE
+*.tmp
+*.log
+.DS_Store
+.vscode/
+.idea/
