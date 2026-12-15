@@ -127,14 +127,14 @@
                 <strong>Быстрая настройка сервера за 3 шага</strong>
                 <span class="sub">Всё применяется мгновенно (Hot-Reload) без перезапуска</span>
               </div>
-              <button class="btn btn-secondary btn-sm" onclick="quickSetupRutwis()">Настроить под Rutwis в 1 клик</button>
+              <button class="btn btn-secondary btn-sm" onclick="quickSetupStreaming()">Быстрый пресет: Стриминг / HLS</button>
             </div>
             <div class="setup-steps">
               <div class="step-card" onclick="switchTab('camouflage')">
                 <div class="step-num" id="st-1">1</div>
                 <div>
                   <div class="step-title">Выбери сайт-приманку</div>
-                  <div class="step-desc" id="st-1-desc">Rutwis или любой другой сайт + страницы визита</div>
+                  <div class="step-desc" id="st-1-desc">Выбери любой сайт-приманку + страницы визита</div>
                 </div>
               </div>
               <div class="step-card" onclick="switchTab('clients'); openUserDrawer()">
@@ -306,7 +306,7 @@
 
             <div class="preset-row">
               <span class="sub">Готовые шаблоны:</span>
-              <button class="chip-btn accent" onclick="applyPreset('rutwis')">Мой сайт Rutwis (Рекомендуется)</button>
+              <button class="chip-btn accent" onclick="applyPreset('streaming')">Стриминг / HLS (Рекомендуется)</button>
               <button class="chip-btn" onclick="applyPreset('auto')">Любой сайт (Авто-обход)</button>
               <button class="chip-btn" onclick="applyPreset('custom_docs')">Документация / Wiki</button>
               <button class="chip-btn" onclick="applyPreset('custom_news')">Новости / Блог</button>
@@ -325,7 +325,7 @@
               <div class="field">
                 <label>Путь скрытого WebSocket-туннеля</label>
                 <input id="camo-wspath" class="input mono" type="text" placeholder="/live/chat/{channel}" oninput="updateCamoPipeline()">
-                <span class="hint">Для Rutwis оставь <code>/live/chat/{channel}</code>. Для чужих сайтов подойдёт <code>/ws/events</code> или <code>/api/v2/stream/{item}</code>.</span>
+                <span class="hint">Для стриминг-профиля оставь <code>/live/chat/{channel}</code>. Для чужих сайтов подойдёт <code>/ws/events</code> или <code>/api/v2/stream/{item}</code>.</span>
               </div>
             </div>
 
@@ -352,10 +352,10 @@
                 <p class="sub">Выбери подходящий режим поведения браузера перед открытием туннеля</p>
               </div>
             </div>
-            <input type="hidden" id="camo-mode" value="rutwis">
+            <input type="hidden" id="camo-mode" value="streaming">
             <div class="mode-cards" id="camo-mode-cards">
-              <button type="button" class="mode-card" data-mode="rutwis" onclick="selectCamoMode('rutwis')">
-                <div class="mode-top"><strong>Стриминг Rutwis</strong><span class="tag ok">HLS + Чат</span></div>
+              <button type="button" class="mode-card" data-mode="streaming" onclick="selectCamoMode('streaming')">
+                <div class="mode-top"><strong>Стриминг / HLS</strong><span class="tag ok">HLS + Чат</span></div>
                 <p>Открывает главную, каталог стримов, выбирает живой канал, подгружает m3u8/превью и подключается в <code>/live/chat/</code>.</p>
               </button>
               <button type="button" class="mode-card" data-mode="auto" onclick="selectCamoMode('auto')">
@@ -572,7 +572,7 @@
               <div class="panel-head"><h3>Адрес сервера и защита от сканеров</h3></div>
               <div class="field">
                 <label>Твой публичный домен (подставляется в ссылки vsm:// и QR-коды)</label>
-                <input id="set-domain" class="input mono" type="text" placeholder="stream.rutwis.ru:443">
+                <input id="set-domain" class="input mono" type="text" placeholder="vpn.example.com:443">
               </div>
               <div class="grid-2">
                 <div class="field">
@@ -679,7 +679,7 @@
               <div class="field">
                 <label>Быстро сгенерировать ECDSA сертификат для домена/IP</label>
                 <div class="input-row">
-                  <input id="tls-gen-domains" class="input mono" type="text" placeholder="stream.rutwis.ru, 127.0.0.1">
+                  <input id="tls-gen-domains" class="input mono" type="text" placeholder="vpn.example.com, 127.0.0.1">
                   <button class="btn btn-secondary" onclick="generateTLSCert()">Создать сертификат</button>
                 </div>
               </div>

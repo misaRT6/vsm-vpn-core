@@ -1,4 +1,4 @@
-package rutwisvpn
+package vsm
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math/big"
@@ -21,8 +22,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
-	"rutwis-vpn/pkg/camouflage"
-	"rutwis-vpn/pkg/proto"
+	"vsm-core/pkg/camouflage"
+	"vsm-core/pkg/proto"
 )
 
 const MaxStreamsPerSession = 512
@@ -456,6 +457,9 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 	serverPriv, err := proto.ParseX25519Priv(cfg.ServerPrivHex)
 	if err != nil {
 		return nil, fmt.Errorf("invalid serverPrivHex: %w", err)
+	}
+	if cfg.ServerPubHex == "" {
+		cfg.ServerPubHex = hex.EncodeToString(serverPriv.PublicKey().Bytes())
 	}
 	var userReg *proto.UserRegistry
 	if cfg.Panel.Enabled {

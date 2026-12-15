@@ -29,9 +29,9 @@
 
 ## Как этим пользоваться (клиент уже есть в репозитории!)
 
-В этом репозитории лежат **оба бинарника**:
-1. **`vsm-edge`** (`cmd/rutwis-edge`) — сервер на VPS + встроенная веб-панель.
-2. **`vsm-client`** (`cmd/rutwis-client`) — **готовый клиент для Windows / Linux / macOS**, который поднимает локальные прокси **SOCKS5 (`127.0.0.1:10808`)** и **HTTP (`127.0.0.1:10809`)**. Их можно сразу указать в браузере, Telegram, системном прокси Windows/Linux или в любом проксификаторе.
+В этом репозитории лежит исходный код **обоих компонентов** (сервера и клиента), собираются за 5 секунд:
+1. **`vsm-edge`** (`cmd/vsm-edge`) — сервер на VPS + встроенная веб-панель.
+2. **`vsm-client`** (`cmd/vsm-client`) — **готовый клиент для Windows / Linux / macOS**, который поднимает локальные прокси **SOCKS5 (`127.0.0.1:10808`)** и **HTTP (`127.0.0.1:10809`)**. Их можно сразу указать в браузере, Telegram, системном прокси Windows/Linux или в любом проксификаторе.
 
 *(GUI-клиенты **Sphere VPN** для Windows и Android с поддержкой импорта `vsm://` и QR-кодов выйдут отдельным релизом.)*
 
@@ -43,16 +43,16 @@
 ```bash
 git clone https://github.com/misaRT6/vsm-vpn-core.git
 cd vsm-vpn-core
-go build -o bin/vsm-edge ./cmd/rutwis-edge
-go build -o bin/vsm-client ./cmd/rutwis-client
+go build -o bin/vsm-edge ./cmd/vsm-edge
+go build -o bin/vsm-client ./cmd/vsm-client
 ```
 
 **Windows (`cmd.exe`):**
 ```cmd
 git clone https://github.com/misaRT6/vsm-vpn-core.git
 cd vsm-vpn-core
-go build -o bin\vsm-edge.exe ./cmd/rutwis-edge
-go build -o bin\vsm-client.exe ./cmd/rutwis-client
+go build -o bin\vsm-edge.exe ./cmd/vsm-edge
+go build -o bin\vsm-client.exe ./cmd/vsm-client
 ```
 
 ---
@@ -99,7 +99,7 @@ bin\vsm-client.exe -config client.json
 
 После появления строки:
 ```text
-[rutwis-client] ГОТОВ -> SOCKS5: 127.0.0.1:10808 | HTTP Proxy: 127.0.0.1:10809
+[vsm-client] ГОТОВ -> SOCKS5: 127.0.0.1:10808 | HTTP Proxy: 127.0.0.1:10809
 ```
 
 Подключайте трафик:
@@ -128,18 +128,9 @@ flowchart LR
 
 ---
 
-## Отпечатки JA3 / JA4 и защита от пробинга
+## Маскировка TLS и защита от пробинга
 
-| Профиль на проводе | JA4 (FoxIO) | GREASE | ALPN |
-|---|---|---|---|
-| Go `crypto/tls` *(стандартный Go)* | `t13d1312h2_f57a46bbacb6_f50d94e863eb` | `false` | `h2, http/1.1` |
-| **VSM HTTPS (Chrome)** | **`t13d1516h2_8daaf6152771_d8a2da3f94cd`** | **`true`** | `h2, http/1.1` |
-| **VSM WSS (Chrome)** | **`t13d1516h1_8daaf6152771_d8a2da3f94cd`** | **`true`** | `http/1.1` |
-| **VSM (Edge)** | `t13d1515h2_8daaf6152771_de4a06bb82e3` | `true` | `h2, http/1.1` |
-| **VSM (Firefox)** | `t13d1715h2_5b57614c22b0_5c2c66f702b0` | `false` | `h2, http/1.1` |
-| **VSM (Safari)** | `t13d2014h2_a09f3c656075_14788d8d241b` | `true` | `h2, http/1.1` |
-| **VSM (iOS)** | `t13d2613h2_2802a3db6c62_845d286b0d67` | `true` | `h2, http/1.1` |
-
+- **Реальные браузерные TLS-отпечатки (`uTLS`):** клиент имитирует `ClientHello` настоящих браузеров (`Chrome`, `Edge`, `Firefox`, `Safari`, `iOS` или `Random`) с нативным `ALPN` и соответствующим `User-Agent`, вместо стандартного Go `crypto/tls`.
 - **Anti-Probing:** Per-IP Rate Limiter, Anti-Probe timing jitter при отклонении битых пакетов, строгий `Same-Origin`, лимит чтения `4 KB` до авторизации и `256 KB` в сессии.
 - **SSRF & Outbound ACL:** блокировка локальных сетей/CGNAT/Cloud Metadata + настраиваемые списки доменов (`*.ads.example`), CIDR и портов (`25`, `445`, `6881`).
 
@@ -149,12 +140,12 @@ flowchart LR
 
 ```text
 ├── cmd/
-│   ├── rutwis-edge/    # Сервер VSM Edge + keygen + встроенная веб-панель
-│   └── rutwis-client/  # Готовый CLI-клиент (SOCKS5 10808 + HTTP 10809)
+│   ├── vsm-edge/    # Сервер VSM Edge + keygen + встроенная веб-панель
+│   └── vsm-client/  # Готовый CLI-клиент (SOCKS5 10808 + HTTP 10809)
 ├── pkg/
 │   ├── proto/          # X25519 + ChaCha20-Poly1305, NonceCache O(1), AEADWSConn
-│   ├── camouflage/     # uTLS, SNI Frag, EcoCache, Auto/Custom/Rutwis, Site Probe
-│   ├── rutwisvpn/      # EdgeServer, Reverse-Proxy, ACL/SSRF, Live Sessions, Client Pool
+│   ├── camouflage/     # uTLS, SNI Frag, EcoCache, Auto/Custom/Streaming, Site Probe
+│   ├── streamingvpn/      # EdgeServer, Reverse-Proxy, ACL/SSRF, Live Sessions, Client Pool
 │   └── panel/          # Веб-панель VSM Control (scrypt, REST API, QR, ECDSA TLS, UI)
 ├── Dockerfile
 └── entrypoint.sh

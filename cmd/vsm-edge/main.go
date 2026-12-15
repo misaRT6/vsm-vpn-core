@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"rutwis-vpn/pkg/camouflage"
-	"rutwis-vpn/pkg/panel"
-	"rutwis-vpn/pkg/proto"
-	"rutwis-vpn/pkg/rutwisvpn"
+	"vsm-core/pkg/camouflage"
+	"vsm-core/pkg/panel"
+	"vsm-core/pkg/proto"
+	"vsm-core/pkg/vsm"
 )
 
 func runKeygen(args []string) {
@@ -48,7 +48,7 @@ func runKeygen(args []string) {
 	pubHost := strings.TrimPrefix(strings.TrimPrefix(strings.TrimRight(*domain, "/"), "https://"), "http://")
 	subToken := panel.GenerateRandomHex(16)
 
-	srvCfg := rutwisvpn.ServerConfig{
+	srvCfg := vsm.ServerConfig{
 		ListenAddr:      "0.0.0.0:8443",
 		PublicDomain:    pubHost,
 		RelayUpstream:   *decoy,
@@ -67,7 +67,7 @@ func runKeygen(args []string) {
 				{Path: "/", Weight: 1, DelayMinMs: 120, DelayMaxMs: 420, FetchAssets: true},
 			},
 		},
-		Panel: rutwisvpn.PanelSettings{
+		Panel: vsm.PanelSettings{
 			Enabled:      true,
 			ListenAddr:   *panelAddr,
 			BasePath:     "",
@@ -85,7 +85,7 @@ func runKeygen(args []string) {
 		},
 	}
 
-	cliCfg := rutwisvpn.ClientConfig{
+	cliCfg := vsm.ClientConfig{
 		SocksListen:     "127.0.0.1:10808",
 		HTTPListen:      "127.0.0.1:10809",
 		PoolSize:        4,
@@ -144,7 +144,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[vsm-edge] cannot read config %s: %v", *cfgPath, err)
 	}
-	var cfg rutwisvpn.ServerConfig
+	var cfg vsm.ServerConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		log.Fatalf("[vsm-edge] bad config json: %v", err)
 	}
@@ -156,7 +156,7 @@ func main() {
 		cfg.Panel.ListenAddr = *panelAddrFlag
 	}
 
-	edge, err := rutwisvpn.NewEdgeServer(cfg)
+	edge, err := vsm.NewEdgeServer(cfg)
 	if err != nil {
 		log.Fatalf("[vsm-edge] init error: %v", err)
 	}

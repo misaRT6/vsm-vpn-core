@@ -18,9 +18,9 @@ import (
 
 	"github.com/skip2/go-qrcode"
 
-	"rutwis-vpn/pkg/camouflage"
-	"rutwis-vpn/pkg/proto"
-	"rutwis-vpn/pkg/rutwisvpn"
+	"vsm-core/pkg/camouflage"
+	"vsm-core/pkg/proto"
+	"vsm-core/pkg/vsm"
 )
 
 //go:embed web/*
@@ -29,7 +29,7 @@ var webFS embed.FS
 const cookieName = "vsm_panel_session"
 
 type Panel struct {
-	edge        *rutwisvpn.EdgeServer
+	edge        *vsm.EdgeServer
 	configPath  string
 	mu          sync.Mutex
 	sessionKey  []byte
@@ -39,7 +39,7 @@ type Panel struct {
 }
 
 // New создаёт контроллер веб-панели управления VSM (3x-ui style).
-func New(edge *rutwisvpn.EdgeServer, configPath string) (*Panel, error) {
+func New(edge *vsm.EdgeServer, configPath string) (*Panel, error) {
 	cfg := edge.Config()
 	basePath := strings.TrimRight(strings.TrimSpace(cfg.Panel.BasePath), "/")
 	if basePath != "" && !strings.HasPrefix(basePath, "/") {
@@ -166,7 +166,7 @@ func (p *Panel) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (p *Panel) saveConfigLocked(cfg rutwisvpn.ServerConfig) error {
+func (p *Panel) saveConfigLocked(cfg vsm.ServerConfig) error {
 	// Сохраняем текущий накопленный трафик пользователей в конфиг при записи на диск
 	stats := p.edge.UserStatsSnapshot()
 	for i := range cfg.Users {
@@ -281,7 +281,7 @@ func (p *Panel) handleStats(w http.ResponseWriter, r *http.Request) {
 			"enabledUsers": enabledUsers,
 			"decoyTarget":  cfg.RelayUpstream,
 			"wsPathPrefix": cfg.WSPathPrefix,
-			"camoMode":     defaultStr(cfg.Camouflage.Mode, "rutwis"),
+			"camoMode":     defaultStr(cfg.Camouflage.Mode, "streaming"),
 		},
 	})
 }
@@ -293,7 +293,7 @@ func defaultStr(s, def string) string {
 	return s
 }
 
-func (p *Panel) buildUserVSMURI(cfg rutwisvpn.ServerConfig, u proto.UserConfig, r *http.Request) string {
+func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *http.Request) string {
 	hostPort := strings.TrimSpace(cfg.PublicDomain)
 	if hostPort == "" {
 		if r != nil && r.Host != "" {
@@ -327,7 +327,7 @@ func (p *Panel) buildUserVSMURI(cfg rutwisvpn.ServerConfig, u proto.UserConfig, 
 	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
 		q.Set("wsPath", cfg.WSPathPrefix)
 	}
-	if cfg.Camouflage.Mode != "" && cfg.Camouflage.Mode != "rutwis" {
+	if cfg.Camouflage.Mode != "" && cfg.Camouflage.Mode != "streaming" {
 		q.Set("camoMode", cfg.Camouflage.Mode)
 	}
 	if cfg.Camouflage.SelectionStrategy != "" {
@@ -336,7 +336,7 @@ func (p *Panel) buildUserVSMURI(cfg rutwisvpn.ServerConfig, u proto.UserConfig, 
 	return fmt.Sprintf("vsm://%s@%s?%s#%s", u.PSKHex, hostPort, q.Encode(), url.PathEscape("VSM-"+u.Name))
 }
 
-func (p *Panel) buildUserClientJSON(cfg rutwisvpn.ServerConfig, u proto.UserConfig, r *http.Request) rutwisvpn.ClientConfig {
+func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r *http.Request) vsm.ClientConfig {
 	host := strings.TrimSpace(cfg.PublicDomain)
 	if host == "" {
 		if r != nil && r.Host != "" {
@@ -378,7 +378,7 @@ func (p *Panel) buildUserClientJSON(cfg rutwisvpn.ServerConfig, u proto.UserConf
 	if eco.MinIntervalSec <= 0 {
 		eco = camouflage.EcoCacheConfig{Enabled: true, MinIntervalSec: 35, MaxIntervalSec: 95, MaxRatioPct: 3.0}
 	}
-	return rutwisvpn.ClientConfig{
+	return vsm.ClientConfig{
 		SocksListen:     "127.0.0.1:10808",
 		HTTPListen:      "127.0.0.1:10809",
 		PoolSize:        poolSize,
@@ -390,7 +390,7 @@ func (p *Panel) buildUserClientJSON(cfg rutwisvpn.ServerConfig, u proto.UserConf
 			EdgeIP:              cd.EdgeIP,
 			DoHServer:           doh,
 			HandshakeTimeoutSec: 20,
-			UserAgent:           camouflage.DefaultUA,
+			UserAgent:           camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint),
 			UTLSFingerprint:     defaultStr(cd.UTLSFingerprint, "chrome"),
 			FallbackChannels:    []string{"general", "live", "news"},
 			TLSFragment:         frag,
@@ -830,7 +830,7 @@ func (p *Panel) handleTransport(w http.ResponseWriter, r *http.Request) {
 		cfg := p.edge.Config()
 		tr := cfg.Transport
 		if tr.MaxStreamsPerSession <= 0 {
-			tr.MaxStreamsPerSession = rutwisvpn.MaxStreamsPerSession
+			tr.MaxStreamsPerSession = vsm.MaxStreamsPerSession
 		}
 		if tr.YamuxKeepAliveSec <= 0 {
 			tr.YamuxKeepAliveSec = 47
@@ -870,8 +870,8 @@ func (p *Panel) handleTransport(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPut:
 		var req struct {
-			Transport      rutwisvpn.TransportTuning       `json:"transport"`
-			ClientDefaults rutwisvpn.ClientProfileDefaults `json:"clientDefaults"`
+			Transport      vsm.TransportTuning       `json:"transport"`
+			ClientDefaults vsm.ClientProfileDefaults `json:"clientDefaults"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
@@ -950,7 +950,7 @@ func (p *Panel) handleBackup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, cfg)
 
 	case http.MethodPost:
-		var imported rutwisvpn.ServerConfig
+		var imported vsm.ServerConfig
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*1024*1024)).Decode(&imported); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid backup json")
 			return

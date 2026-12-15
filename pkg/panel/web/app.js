@@ -183,7 +183,7 @@ function selectCamoMode(mode) {
   updateCamoPipeline();
 }
 
-async function quickSetupRutwis() {
+async function quickSetupStreaming() {
   try {
     await api('api/camouflage', {
       method: 'PUT',
@@ -191,7 +191,7 @@ async function quickSetupRutwis() {
         relayUpstream: 'http://127.0.0.1:3000',
         wsPathPrefix: '/live/chat/',
         profile: {
-          mode: 'rutwis',
+          mode: 'streaming',
           selectionStrategy: 'random',
           wsPath: '/live/chat/{channel}',
           landingPages: [{ path: '/', weight: 1, fetchAssets: true }],
@@ -199,7 +199,7 @@ async function quickSetupRutwis() {
         },
       }),
     });
-    toast('Профиль Rutwis (/live/chat/{channel}) применён в 1 клик!');
+    toast('Профиль Стриминг / HLS (/live/chat/{channel}) применён в 1 клик!');
     await Promise.all([loadStats(), loadCamouflage()]);
   } catch (err) { toast(err.message, 'err'); }
 }
@@ -594,7 +594,7 @@ async function loadCamouflage() {
     const p = data.profile || {};
     document.getElementById('camo-upstream').value = data.relayUpstream || '';
     document.getElementById('camo-wspath').value = p.wsPath || data.wsPathPrefix || '/live/chat/';
-    selectCamoMode(p.mode || 'rutwis');
+    selectCamoMode(p.mode || 'streaming');
     const strat = p.selectionStrategy || 'random';
     document.getElementById('camo-strategy').value = strat;
     document.querySelectorAll('#camo-strat-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === strat));
@@ -658,7 +658,7 @@ function applyPreset(name) {
     [{ path: '/dashboard', weight: 2, delayMinMs: 150, delayMaxMs: 400, fetchAssets: true },
      { path: '/pricing', weight: 1, delayMinMs: 120, delayMaxMs: 350, fetchAssets: true }].forEach(addPageRow);
   } else {
-    selectCamoMode('rutwis');
+    selectCamoMode('streaming');
     document.getElementById('camo-strategy').value = 'random';
     document.querySelectorAll('#camo-strat-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === 'random'));
     document.getElementById('camo-wspath').value = '/live/chat/{channel}';

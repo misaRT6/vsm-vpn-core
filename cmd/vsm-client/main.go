@@ -20,11 +20,11 @@ import (
 	"syscall"
 	"time"
 
-	"rutwis-vpn/pkg/proto"
-	"rutwis-vpn/pkg/rutwisvpn"
+	"vsm-core/pkg/proto"
+	"vsm-core/pkg/vsm"
 )
 
-func handleSocks5(conn net.Conn, client *rutwisvpn.Client) {
+func handleSocks5(conn net.Conn, client *vsm.Client) {
 	defer conn.Close()
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -105,7 +105,7 @@ func handleSocks5(conn net.Conn, client *rutwisvpn.Client) {
 	_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 }
 
-func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *rutwisvpn.Client) {
+func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
 	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
 		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -293,7 +293,7 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.Conn.Read(p)
 }
 
-func handleHTTPProxy(conn net.Conn, client *rutwisvpn.Client) {
+func handleHTTPProxy(conn net.Conn, client *vsm.Client) {
 	defer conn.Close()
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -404,11 +404,11 @@ func main() {
 
 	raw, err := os.ReadFile(*cfgPath)
 	if err != nil {
-		log.Fatalf("[rutwis-client] cannot read config %s: %v", *cfgPath, err)
+		log.Fatalf("[vsm-client] cannot read config %s: %v", *cfgPath, err)
 	}
-	var cfg rutwisvpn.ClientConfig
+	var cfg vsm.ClientConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		log.Fatalf("[rutwis-client] bad config json: %v", err)
+		log.Fatalf("[vsm-client] bad config json: %v", err)
 	}
 	if cfg.SocksListen == "" {
 		cfg.SocksListen = "127.0.0.1:10808"
@@ -417,27 +417,27 @@ func main() {
 		cfg.HTTPListen = "127.0.0.1:10809"
 	}
 
-	client, err := rutwisvpn.NewClient(cfg)
+	client, err := vsm.NewClient(cfg)
 	if err != nil {
-		log.Fatalf("[rutwis-client] init error: %v", err)
+		log.Fatalf("[vsm-client] init error: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := client.Start(ctx); err != nil {
-		log.Fatalf("[rutwis-client] start failed: %v", err)
+		log.Fatalf("[vsm-client] start failed: %v", err)
 	}
 	defer client.Close()
 
 	if err := startListener(ctx, cfg.SocksListen, func(c net.Conn) { handleSocks5(c, client) }); err != nil {
-		log.Fatalf("[rutwis-client] socks5 listen failed: %v", err)
+		log.Fatalf("[vsm-client] socks5 listen failed: %v", err)
 	}
 	if err := startListener(ctx, cfg.HTTPListen, func(c net.Conn) { handleHTTPProxy(c, client) }); err != nil {
-		log.Fatalf("[rutwis-client] http listen failed: %v", err)
+		log.Fatalf("[vsm-client] http listen failed: %v", err)
 	}
 
-	log.Printf("[rutwis-client] ГОТОВ -> SOCKS5: %s | HTTP Proxy: %s", cfg.SocksListen, cfg.HTTPListen)
+	log.Printf("[vsm-client] ГОТОВ -> SOCKS5: %s | HTTP Proxy: %s", cfg.SocksListen, cfg.HTTPListen)
 	<-ctx.Done()
-	log.Printf("[rutwis-client] остановка...")
+	log.Printf("[vsm-client] остановка...")
 }

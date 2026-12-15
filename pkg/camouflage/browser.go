@@ -23,7 +23,29 @@ import (
 	"golang.org/x/net/http2"
 )
 
-const DefaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+const (
+	DefaultUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	DefaultEdgeUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
+	DefaultFirefoxUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
+	DefaultSafariUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+	DefaultIOSUA     = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+)
+
+// DefaultUAForFingerprint возвращает User-Agent, строго соответствующий выбранному uTLS-отпечатку.
+func DefaultUAForFingerprint(fp string) string {
+	switch strings.ToLower(strings.TrimSpace(fp)) {
+	case "edge":
+		return DefaultEdgeUA
+	case "firefox":
+		return DefaultFirefoxUA
+	case "safari":
+		return DefaultSafariUA
+	case "ios":
+		return DefaultIOSUA
+	default:
+		return DefaultUA
+	}
+}
 
 type TLSFragConfig struct {
 	Enabled       bool `json:"enabled"`
@@ -49,9 +71,9 @@ type VisitPage struct {
 	FetchAssets bool   `json:"fetchAssets,omitempty"`
 }
 
-// SiteProfile управляет универсальной маскировкой под любой сайт (auto-crawl, custom-сценарий или rutwis).
+// SiteProfile управляет универсальной маскировкой под любой сайт (auto-crawl, custom-сценарий или streaming).
 type SiteProfile struct {
-	Mode              string            `json:"mode,omitempty"`              // "auto" | "custom" | "rutwis" (default "rutwis")
+	Mode              string            `json:"mode,omitempty"`              // "auto" | "custom" | "streaming" (default "streaming")
 	SelectionStrategy string            `json:"selectionStrategy,omitempty"` // "random" | "weighted" | "sequential" | "fixed"
 	LandingPages      []VisitPage       `json:"landingPages,omitempty"`
 	AssetPaths        []string          `json:"assetPaths,omitempty"`
@@ -217,7 +239,7 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		return nil, err
 	}
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = DefaultUA
+		cfg.UserAgent = DefaultUAForFingerprint(cfg.UTLSFingerprint)
 	}
 	if cfg.HandshakeTimeoutSec <= 0 {
 		cfg.HandshakeTimeoutSec = 45
@@ -481,6 +503,11 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 	req.Header.Set("Accept-Language", lang)
+	if e.isChromiumFP() {
+		req.Header.Set("Sec-CH-UA", `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`)
+		req.Header.Set("Sec-CH-UA-Mobile", "?0")
+		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
+	}
 	if referer == "" {
 		req.Header.Set("Sec-Fetch-Site", "none")
 	} else {
@@ -560,7 +587,7 @@ func slugFromPath(p string) string {
 // EmulateVisit имитирует реальный браузерный заход в зависимости от выбранного режима маскировки:
 // - "custom": посещает выбранные администратором страницы по стратегии (random/weighted/sequential/fixed) + их ассеты.
 // - "auto": заходит на главную любого сайта, сам извлекает реальные ссылки и ассеты из HTML и переходит по ним.
-// - "rutwis" (default): классический профиль стриминговой платформы.
+// - "streaming" (default): классический профиль стриминговой платформы.
 func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, error) {
 	mode := strings.ToLower(strings.TrimSpace(e.cfg.Profile.Mode))
 	switch mode {
@@ -569,7 +596,7 @@ func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, erro
 	case "auto":
 		return e.emulateAutoSite(ctx)
 	default:
-		return e.emulateRutwisSite(ctx)
+		return e.emulateStreamingSite(ctx)
 	}
 }
 
@@ -708,7 +735,7 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 	return sess, nil
 }
 
-func (e *BrowserEngine) emulateRutwisSite(ctx context.Context) (*SessionContext, error) {
+func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionContext, error) {
 	base := e.parsedBase.String()
 	sess := &SessionContext{
 		Channel:      e.cfg.FallbackChannels[randRange(0, len(e.cfg.FallbackChannels)-1)],

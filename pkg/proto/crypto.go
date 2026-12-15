@@ -267,7 +267,7 @@ func deriveKeys(shared, psk, ephPub, nonce []byte) (hsKey, c2sKey, s2cKey []byte
 	salt = append(salt, psk...)
 	salt = append(salt, nonce...)
 
-	r := hkdf.New(sha256.New, shared, salt, append([]byte("rutwis-v2-session:"), ephPub...))
+	r := hkdf.New(sha256.New, shared, salt, append([]byte("vsm-v2-session:"), ephPub...))
 	buf := make([]byte, 96)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, nil, nil, err

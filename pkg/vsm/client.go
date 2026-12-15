@@ -1,4 +1,4 @@
-package rutwisvpn
+package vsm
 
 import (
 	"context"
@@ -16,8 +16,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 
-	"rutwis-vpn/pkg/camouflage"
-	"rutwis-vpn/pkg/proto"
+	"vsm-core/pkg/camouflage"
+	"vsm-core/pkg/proto"
 )
 
 type ClientConfig struct {
@@ -42,7 +42,7 @@ type poolSlot struct {
 	createdAt time.Time
 }
 
-// Client — готовый встраиваемый транспортный клиент протокола Rutwis v2.
+// Client — готовый встраиваемый транспортный клиент протокола VSM v2.
 // Поддерживает стандартный DialContext(ctx, network, addr) для интеграции в любое Go VPN-приложение.
 type Client struct {
 	cfg       ClientConfig
@@ -156,13 +156,13 @@ func (c *Client) Start(parentCtx context.Context) error {
 	initCtx, initCancel := context.WithTimeout(runCtx, timeout)
 	defer initCancel()
 
-	log.Printf("[rutwis-client] эмулируем заход на сайт (лимит %v)...", timeout)
+	log.Printf("[vsm-client] эмулируем заход на сайт (лимит %v)...", timeout)
 	visit, err := c.browser.EmulateVisit(initCtx)
 	if err != nil {
 		cancel()
 		return err
 	}
-	log.Printf("[rutwis-client] выбран живой канал #%s (сегментов для кэша: %d)", visit.Channel, len(visit.SegmentURLs))
+	log.Printf("[vsm-client] выбран живой канал #%s (сегментов для кэша: %d)", visit.Channel, len(visit.SegmentURLs))
 
 	c.mu.Lock()
 	c.curVisit = visit
@@ -203,7 +203,7 @@ func (c *Client) Start(parentCtx context.Context) error {
 	c.slots = created
 	c.mu.Unlock()
 
-	log.Printf("[rutwis-client] поднято %d/%d скоростных потоков на #%s", len(created), c.cfg.PoolSize, visit.Channel)
+	log.Printf("[vsm-client] поднято %d/%d скоростных потоков на #%s", len(created), c.cfg.PoolSize, visit.Channel)
 
 	go c.maintainPool(runCtx)
 	go c.browser.RunEcoCache(runCtx, c.getVisit, &c.vpnBytes)
@@ -276,7 +276,7 @@ func (c *Client) maintainPool(ctx context.Context) {
 				c.mu.Lock()
 				c.curVisit = v
 				c.mu.Unlock()
-				log.Printf("[rutwis-client] фоновый переход на канал #%s", v.Channel)
+				log.Printf("[vsm-client] фоновый переход на канал #%s", v.Channel)
 			}
 			cancel()
 		}
