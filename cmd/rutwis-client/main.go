@@ -29,6 +29,7 @@ func handleSocks5(conn net.Conn, client *rutwisvpn.Client) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	var hdr [2]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x05 {
@@ -83,6 +84,7 @@ func handleSocks5(conn net.Conn, client *rutwisvpn.Client) {
 		return
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
+	_ = conn.SetReadDeadline(time.Time{})
 
 	if cmd == 0x01 {
 		remote, err := client.OpenTargetStream(proto.CmdTCP, host, port)
@@ -239,7 +241,14 @@ func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *rutwisvpn.Client) {
 		copy(pkt[0:2], lh[:])
 		copy(pkt[2:], payload)
 		_ = stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		_, _ = stream.Write(pkt)
+		if _, err := stream.Write(pkt); err != nil {
+			mu.Lock()
+			if udpStreams[key] == stream {
+				delete(udpStreams, key)
+			}
+			mu.Unlock()
+			_ = stream.Close()
+		}
 	}
 }
 
@@ -289,12 +298,14 @@ func handleHTTPProxy(conn net.Conn, client *rutwisvpn.Client) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	br := bufio.NewReaderSize(conn, 16*1024)
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	wrappedConn := &bufferedConn{Conn: conn, r: br}
 
 	if strings.EqualFold(req.Method, http.MethodConnect) {

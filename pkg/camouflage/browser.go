@@ -77,12 +77,22 @@ type Config struct {
 }
 
 type SessionContext struct {
-	Channel      string
-	VisitedPage  string
-	ServerTimeMs int64
-	ThumbURL     string
-	SegmentURLs  []string
-	Referer      string
+	Channel       string
+	VisitedPage   string
+	ServerTimeMs  int64
+	ClockOffsetMs int64
+	ThumbURL      string
+	SegmentURLs   []string
+	Referer       string
+}
+
+// CurrentServerTimeMs возвращает актуальное серверное время с учётом смещения,
+// чтобы реконнекты спустя >5 минут никогда не падали по ErrClockSkew.
+func (s *SessionContext) CurrentServerTimeMs() int64 {
+	if s == nil {
+		return time.Now().UnixMilli()
+	}
+	return time.Now().UnixMilli() + s.ClockOffsetMs
 }
 
 func randRange(min, max int) int {
@@ -188,6 +198,7 @@ type BrowserEngine struct {
 	cfg        Config
 	parsedBase *url.URL
 	cachedIP   string
+	cachedIPAt time.Time
 	ipMu       sync.RWMutex
 	httpClient *http.Client
 	rawDialFn  func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -257,8 +268,9 @@ func (e *BrowserEngine) resolveHostIP(ctx context.Context, host string) string {
 	}
 	e.ipMu.RLock()
 	cached := e.cachedIP
+	fresh := cached != "" && time.Since(e.cachedIPAt) < 10*time.Minute
 	e.ipMu.RUnlock()
-	if cached != "" {
+	if fresh {
 		return cached
 	}
 
@@ -266,9 +278,13 @@ func (e *BrowserEngine) resolveHostIP(ctx context.Context, host string) string {
 		if ip := e.queryDoH(ctx, host); ip != "" {
 			e.ipMu.Lock()
 			e.cachedIP = ip
+			e.cachedIPAt = time.Now()
 			e.ipMu.Unlock()
 			return ip
 		}
+	}
+	if cached != "" {
+		return cached
 	}
 	return host
 }
@@ -751,6 +767,7 @@ func (e *BrowserEngine) emulateRutwisSite(ctx context.Context) (*SessionContext,
 		if json.Unmarshal(chBody, &meta) == nil {
 			if meta.Relay.ServerTime > 0 {
 				sess.ServerTimeMs = meta.Relay.ServerTime
+				sess.ClockOffsetMs = meta.Relay.ServerTime - time.Now().UnixMilli()
 			}
 			if meta.Relay.HLSUrl != "" {
 				// 4. Подтягиваем master -> 1 variant -> собираем реальные сегментные URL для фонового кэш-прогрева

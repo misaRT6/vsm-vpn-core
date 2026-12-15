@@ -98,7 +98,7 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 		return nil, err
 	}
 
-	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.ServerTimeMs)
+	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.CurrentServerTimeMs())
 	if err != nil {
 		_ = ws.Close()
 		return nil, err
@@ -145,7 +145,9 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 
 func (c *Client) Start(parentCtx context.Context) error {
 	runCtx, cancel := context.WithCancel(parentCtx)
+	c.mu.Lock()
 	c.cancel = cancel
+	c.mu.Unlock()
 
 	timeout := time.Duration(c.cfg.Camouflage.HandshakeTimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -212,13 +214,14 @@ func (c *Client) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	if c.cancel != nil {
-		c.cancel()
-	}
 	c.mu.Lock()
+	cancel := c.cancel
 	slots := c.slots
 	c.slots = nil
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	for _, s := range slots {
 		_ = s.sess.Close()
 	}
@@ -298,6 +301,7 @@ func (c *Client) maintainPool(ctx context.Context) {
 			healthy = append(healthy, s)
 		}
 
+		var newlyDialed []*poolSlot
 		if len(healthy) < c.cfg.PoolSize && visit != nil && !c.closed.Load() {
 			deficit := c.cfg.PoolSize - len(healthy)
 			for i := 0; i < deficit; i++ {
@@ -309,6 +313,7 @@ func (c *Client) maintainPool(ctx context.Context) {
 				cancel()
 				if err == nil {
 					healthy = append(healthy, slot)
+					newlyDialed = append(newlyDialed, slot)
 					needSave = true
 				}
 			}
@@ -318,8 +323,13 @@ func (c *Client) maintainPool(ctx context.Context) {
 			c.mu.Lock()
 			if !c.closed.Load() {
 				c.slots = healthy
+				c.mu.Unlock()
+			} else {
+				c.mu.Unlock()
+				for _, s := range newlyDialed {
+					_ = s.sess.Close()
+				}
 			}
-			c.mu.Unlock()
 		}
 	}
 }
@@ -359,36 +369,56 @@ func (c *Client) OpenTargetStream(cmd byte, host string, port uint16) (net.Conn,
 	}
 
 	startIdx := int(c.rrCounter.Add(1) % uint64(len(slots)))
-	var chosen *poolSlot
-	bestLoad := 1 << 30
-	for i := 0; i < len(slots); i++ {
-		s := slots[(startIdx+i)%len(slots)]
-		if s.sess.IsClosed() {
+	// Сортируем кандидатов: пробуем наименее нагруженный живой слот, при сбое OpenStream
+	// автоматически переключаемся на следующий живой слот (failover без обрыва запроса).
+	tried := make([]bool, len(slots))
+	var lastErr error
+	for attempt := 0; attempt < len(slots); attempt++ {
+		bestIdx := -1
+		bestLoad := 1 << 30
+		for i := 0; i < len(slots); i++ {
+			idx := (startIdx + i) % len(slots)
+			if tried[idx] {
+				continue
+			}
+			s := slots[idx]
+			if s.sess.IsClosed() {
+				tried[idx] = true
+				continue
+			}
+			streams := s.sess.NumStreams()
+			if streams < bestLoad {
+				bestLoad = streams
+				bestIdx = idx
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		tried[bestIdx] = true
+		stream, err := slots[bestIdx].sess.OpenStream()
+		if err != nil {
+			lastErr = err
 			continue
 		}
-		streams := s.sess.NumStreams()
-		if streams < bestLoad {
-			bestLoad = streams
-			chosen = s
+		if err := proto.WriteStreamHeader(stream, cmd, host, port); err != nil {
+			_ = stream.Close()
+			lastErr = err
+			continue
 		}
+		return &countingConn{Conn: stream, counter: &c.vpnBytes}, nil
 	}
-	if chosen == nil {
-		return nil, errors.New("all tunnel slots closed")
+	if lastErr != nil {
+		return nil, lastErr
 	}
-
-	stream, err := chosen.sess.OpenStream()
-	if err != nil {
-		return nil, err
-	}
-	if err := proto.WriteStreamHeader(stream, cmd, host, port); err != nil {
-		_ = stream.Close()
-		return nil, err
-	}
-	return &countingConn{Conn: stream, counter: &c.vpnBytes}, nil
+	return nil, errors.New("all tunnel slots closed")
 }
 
 // DialContext — стандартный интерфейс net.Dialer для прямого встраивания в сторонние VPN-клиенты.
 func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
