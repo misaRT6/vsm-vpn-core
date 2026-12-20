@@ -41,6 +41,15 @@ var CopyBufPool = sync.Pool{
 	},
 }
 
+// frameBufPool переиспользует буферы шифрования кадров между всеми активными туннелями,
+// чтобы простаивающие сессии не держали ~34 КБ RAM на каждый туннель (экономия ~2 ГБ при 60k юзерах).
+var frameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, FullTLSRecordBytes+512)
+		return &b
+	},
+}
+
 func cryptoRandInt(min, max int) int {
 	if max <= min {
 		return min
@@ -64,8 +73,6 @@ type AEADWSConn struct {
 	recvNonce  [NonceSize]byte
 	writeMu    sync.Mutex
 	readMu     sync.Mutex
-	plainBuf   []byte
-	sealBuf    []byte
 	padRNG     *mathrand.ChaCha8
 	readBuf    []byte
 	readOffset int
@@ -102,8 +109,6 @@ func NewAEADWSConn(ws *websocket.Conn, isClient bool, keys *SessionKeys) *AEADWS
 		ws:       ws,
 		sendAEAD: sendA,
 		recvAEAD: recvA,
-		plainBuf: make([]byte, 0, FullTLSRecordBytes+512),
-		sealBuf:  make([]byte, 0, FullTLSRecordBytes+512),
 		padRNG:   mathrand.NewChaCha8(rngSeed),
 		stopHB:   make(chan struct{}),
 	}
@@ -180,10 +185,15 @@ func (c *AEADWSConn) sendFrame(chunk []byte, forcedPad int) error {
 	}
 
 	plainLen := FrameHdrSize + len(chunk) + padLen
-	if cap(c.plainBuf) < plainLen {
-		c.plainBuf = make([]byte, plainLen)
+	plainPtr := frameBufPool.Get().(*[]byte)
+	plainBacking := *plainPtr
+	if cap(plainBacking) < plainLen {
+		plainBacking = make([]byte, plainLen)
+		*plainPtr = plainBacking
 	}
-	plain := c.plainBuf[:plainLen]
+	defer frameBufPool.Put(plainPtr)
+	plain := plainBacking[:plainLen]
+
 	binary.BigEndian.PutUint16(plain[0:2], uint16(len(chunk)))
 	copy(plain[2:], chunk)
 	if padLen > 0 {
@@ -194,10 +204,15 @@ func (c *AEADWSConn) sendFrame(chunk []byte, forcedPad int) error {
 	c.sendSeq++
 
 	needSeal := plainLen + c.sendAEAD.Overhead()
-	if cap(c.sealBuf) < needSeal {
-		c.sealBuf = make([]byte, 0, needSeal)
+	sealPtr := frameBufPool.Get().(*[]byte)
+	sealBacking := *sealPtr
+	if cap(sealBacking) < needSeal {
+		sealBacking = make([]byte, needSeal)
+		*sealPtr = sealBacking
 	}
-	sealed := c.sendAEAD.Seal(c.sealBuf[:0], c.sendNonce[:], plain, nil)
+	defer frameBufPool.Put(sealPtr)
+
+	sealed := c.sendAEAD.Seal(sealBacking[:0], c.sendNonce[:], plain, nil)
 	if err := c.ws.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
 		return err
 	}
@@ -232,7 +247,7 @@ func (c *AEADWSConn) Read(p []byte) (int, error) {
 		binary.LittleEndian.PutUint64(c.recvNonce[4:12], c.recvSeq)
 		c.recvSeq++
 
-		plain, err := c.recvAEAD.Open(c.readBuf[:0], c.recvNonce[:], data, nil)
+		plain, err := c.recvAEAD.Open(data[:0], c.recvNonce[:], data, nil)
 		if err != nil || len(plain) < FrameHdrSize {
 			return 0, errors.New("aead decrypt error")
 		}
@@ -256,6 +271,10 @@ func (c *AEADWSConn) Read(p []byte) (int, error) {
 
 	n := copy(p, c.readBuf[c.readOffset:])
 	c.readOffset += n
+	if c.readOffset >= len(c.readBuf) {
+		c.readBuf = nil
+		c.readOffset = 0
+	}
 	return n, nil
 }
 

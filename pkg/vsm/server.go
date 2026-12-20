@@ -306,8 +306,9 @@ func dialTargetUDP(host string, port uint16, allowPrivate bool, blockedDomains [
 }
 
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*rateBucket
+	mu        sync.Mutex
+	buckets   map[string]*rateBucket
+	lastPrune int64
 }
 
 type rateBucket struct {
@@ -327,7 +328,8 @@ func (l *ipRateLimiter) Allow(ip string, maxPerMin int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.buckets) > 4096 {
+	if len(l.buckets) > 16384 && now-l.lastPrune >= 30 {
+		l.lastPrune = now
 		for k, b := range l.buckets {
 			if now >= b.resetAt {
 				delete(l.buckets, k)
@@ -503,9 +505,10 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 	}
 
 	// Защищённый CheckOrigin: разрешаем same-origin или пустой Origin, блокируем сторонние сайты.
+	// 16 КБ буфер + WriteBufferPool экономит ~112 КБ RAM на каждый туннель (~6.7 ГБ на 60k юзерах).
 	s.wsUpgrader = websocket.Upgrader{
-		ReadBufferSize:  128 * 1024,
-		WriteBufferSize: 128 * 1024,
+		ReadBufferSize:  16 * 1024,
+		WriteBufferSize: 16 * 1024,
 		WriteBufferPool: &wsServerWritePool,
 		CheckOrigin: func(r *http.Request) bool {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))

@@ -633,6 +633,7 @@ func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext,
 			limit = len(allAssets)
 		}
 		for i := 0; i < limit; i++ {
+			SleepJitter(ctx, 40, 140)
 			_, _, _ = e.doBrowserGET(ctx, allAssets[i], sess.Referer)
 		}
 	}
@@ -644,6 +645,9 @@ func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext,
 			maxD = minD
 		}
 		SleepJitter(ctx, minD, maxD)
+	} else {
+		// Естественная пауза рендера страницы и запуска JS перед открытием WebSocket (анти-DPI)
+		SleepJitter(ctx, 800, 2100)
 	}
 	return sess, nil
 }
@@ -676,16 +680,17 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 	pages, assets := ExtractSiteLinks(string(body), e.parsedBase)
 	referer := base + startPath
 
-	// Загружаем несколько реальных CSS/JS/IMG с главной
+	// Загружаем несколько реальных CSS/JS/IMG с главной с естественным разбросом браузера
 	assetLimit := maxAssets
 	if assetLimit > len(assets) {
 		assetLimit = len(assets)
 	}
 	for i := 0; i < assetLimit; i++ {
+		SleepJitter(ctx, 40, 140)
 		_, _, _ = e.doBrowserGET(ctx, assets[i], referer)
 	}
 
-	// Выбираем внутренние страницы по стратегии и переходим на них как живой пользователь
+	// Выбираем внутренние страницы по стратегии и переходим на них с человеческой паузой (1.1–2.8 с)
 	var candidates []VisitPage
 	for _, p := range pages {
 		if p != startPath {
@@ -695,7 +700,7 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 	lastPage := startPath
 	for i := 0; i < maxLinks && len(candidates) > 0; i++ {
 		next := pickPageByStrategy(candidates, prof.SelectionStrategy)
-		SleepJitter(ctx, 120, 480)
+		SleepJitter(ctx, 1100, 2800)
 		pBody, _, pErr := e.doPageNavigate(ctx, next.Path, referer)
 		if pErr == nil {
 			lastPage = next.Path
@@ -703,6 +708,7 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 			_, moreAssets := ExtractSiteLinks(string(pBody), e.parsedBase)
 			assets = append(assets, moreAssets...)
 			if len(moreAssets) > 0 {
+				SleepJitter(ctx, 45, 160)
 				_, _, _ = e.doBrowserGET(ctx, moreAssets[0], referer)
 			}
 		}
@@ -715,6 +721,8 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 		}
 		candidates = filtered
 	}
+	// Пауза на загрузку и инициализацию JS страницы перед открытием WebSocket
+	SleepJitter(ctx, 450, 1100)
 
 	sess := &SessionContext{
 		Channel:      slugFromPath(lastPage),
@@ -736,14 +744,16 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 		ServerTimeMs: time.Now().UnixMilli(),
 	}
 
-	// 1. Главная страница + CSS
+	// 1. Главная страница + CSS (с естественной паузой парсинга HTML)
 	_, _, err := e.doBrowserGET(ctx, "/", "")
 	if err != nil {
 		return nil, fmt.Errorf("site unreachable on /: %w", err)
 	}
+	SleepJitter(ctx, 60, 180)
 	_, _, _ = e.doBrowserGET(ctx, "/css/style.css", base+"/")
 
 	// 2. Каталог стримов — выбираем случайный живой канал
+	SleepJitter(ctx, 50, 150)
 	catBody, code, err := e.doBrowserGET(ctx, "/live/catalog", base+"/")
 	if err == nil && code == 200 {
 		var cat struct {
@@ -767,15 +777,22 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 		}
 	}
 
+	// Человеческая пауза просмотра каталога перед кликом по стриму (0.9–2.2 с)
+	SleepJitter(ctx, 900, 2200)
+
 	watchURL := fmt.Sprintf("/watch.html?channel=%s", url.QueryEscape(sess.Channel))
 	sess.Referer = base + watchURL
 	sess.ThumbURL = fmt.Sprintf("/media/thumb/%s.jpg", url.PathEscape(sess.Channel))
 
 	// 3. Страница просмотра + аккаунт + смайлы + метаданные канала (берём serverTime)
 	_, _, _ = e.doBrowserGET(ctx, watchURL, base+"/")
+	SleepJitter(ctx, 80, 240)
 	_, _, _ = e.doBrowserGET(ctx, "/account/me", sess.Referer)
+	SleepJitter(ctx, 35, 110)
 	_, _, _ = e.doBrowserGET(ctx, "/live/emotes/"+url.PathEscape(sess.Channel), sess.Referer)
+	SleepJitter(ctx, 35, 110)
 	_, _, _ = e.doBrowserGET(ctx, sess.ThumbURL, base+"/")
+	SleepJitter(ctx, 40, 130)
 
 	chBody, code, err := e.doBrowserGET(ctx, "/live/channel/"+url.PathEscape(sess.Channel), sess.Referer)
 	if err == nil && code == 200 {
@@ -819,6 +836,8 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 		}
 	}
 
+	// Пауза на инициализацию видеоплеера и JS-чата перед открытием WebSocket (0.45–1.15 с)
+	SleepJitter(ctx, 450, 1150)
 	return sess, nil
 }
 

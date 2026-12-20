@@ -23,7 +23,8 @@ const (
 	NonceSize       = 12
 	EphPubSize      = 32
 	UserTagSize     = 8
-	MaxNonceEntries = 65536
+	MaxNonceEntries = 262144 // 256K записей (~10 MB RAM) — выдерживает массовый реконнект 60k+ юзеров
+	nonceShardCount = 32
 )
 
 var (
@@ -48,8 +49,20 @@ type UserKey struct {
 }
 
 type UserRegistry struct {
-	mu    sync.RWMutex
-	users []*UserKey
+	mu     sync.RWMutex
+	users  []*UserKey
+	byID   map[[8]byte]*UserKey
+	byName map[string]*UserKey
+}
+
+func buildUserIndex(users []*UserKey) (map[[8]byte]*UserKey, map[string]*UserKey) {
+	byID := make(map[[8]byte]*UserKey, len(users))
+	byName := make(map[string]*UserKey, len(users))
+	for _, u := range users {
+		byID[u.ID] = u
+		byName[u.Name] = u
+	}
+	return byID, byName
 }
 
 func buildUserKeys(configs []UserConfig) ([]*UserKey, error) {
@@ -102,7 +115,8 @@ func NewUserRegistry(configs []UserConfig) (*UserRegistry, error) {
 	if len(users) == 0 {
 		return nil, errors.New("no users configured")
 	}
-	return &UserRegistry{users: users}, nil
+	byID, byName := buildUserIndex(users)
+	return &UserRegistry{users: users, byID: byID, byName: byName}, nil
 }
 
 // NewDynamicUserRegistry позволяет стартовать панель даже при пустом списке пользователей.
@@ -111,17 +125,21 @@ func NewDynamicUserRegistry(configs []UserConfig) (*UserRegistry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &UserRegistry{users: users}, nil
+	byID, byName := buildUserIndex(users)
+	return &UserRegistry{users: users, byID: byID, byName: byName}, nil
 }
 
-// Replace атомарно обновляет список пользователей без перезапуска сервера (hot-reload).
+// Replace атомарно обновляет список пользователей и O(1) индексы без перезапуска сервера (hot-reload).
 func (r *UserRegistry) Replace(configs []UserConfig) error {
 	users, err := buildUserKeys(configs)
 	if err != nil {
 		return err
 	}
+	byID, byName := buildUserIndex(users)
 	r.mu.Lock()
 	r.users = users
+	r.byID = byID
+	r.byName = byName
 	r.mu.Unlock()
 	return nil
 }
@@ -134,16 +152,26 @@ func (r *UserRegistry) Snapshot() []*UserKey {
 	return out
 }
 
+// LookupByID возвращает пользователя по 8-байтовому ID за O(1).
+func (r *UserRegistry) LookupByID(id [8]byte) (*UserKey, bool) {
+	r.mu.RLock()
+	u, ok := r.byID[id]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return u, true
+}
+
 func (r *UserRegistry) Get(name string) (*UserKey, bool) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, u := range r.users {
-		if u.Name == name {
-			cp := *u
-			return &cp, true
-		}
+	u, ok := r.byName[name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	cp := *u
+	return &cp, true
 }
 
 type UserConfig struct {
@@ -160,8 +188,7 @@ type UserConfig struct {
 
 func BoolPtr(v bool) *bool { return &v }
 
-// NonceCache защищает от replay-атак за O(1) с жёстким кольцевым лимитом памяти (защита от OOM и CPU DoS).
-type NonceCache struct {
+type nonceShard struct {
 	mu           sync.Mutex
 	entries      map[[NonceSize]byte]int64
 	ring         [][NonceSize]byte
@@ -169,48 +196,63 @@ type NonceCache struct {
 	lastPruneSec int64
 }
 
+// NonceCache защищает от replay-атак за O(1) с 32-шардовым разбиением (без lock contention на 8–32 ядрах)
+// и жёстким кольцевым лимитом MaxNonceEntries (защита от OOM и CPU DoS).
+type NonceCache struct {
+	shards [nonceShardCount]nonceShard
+}
+
 func NewNonceCache() *NonceCache {
-	return &NonceCache{
-		entries: make(map[[NonceSize]byte]int64, 1024),
+	c := &NonceCache{}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[[NonceSize]byte]int64, 128)
 	}
+	return c
 }
 
 func (c *NonceCache) CheckAndAdd(nonce [NonceSize]byte, nowSec int64) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	const maxPerShard = MaxNonceEntries / nonceShardCount
+	sh := &c.shards[nonce[0]&(nonceShardCount-1)]
 
-	if _, exists := c.entries[nonce]; exists {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	if _, exists := sh.entries[nonce]; exists {
 		return false
 	}
 
-	// Редкая очистка просроченных записей (не чаще раза в 30с), чтобы не было O(N^2) CPU DoS.
-	if len(c.entries) >= 8192 && nowSec-c.lastPruneSec >= 30 {
-		c.lastPruneSec = nowSec
+	// Редкая очистка просроченных записей (не чаще раза в 30с на шард), чтобы не было O(N^2) CPU DoS.
+	if len(sh.entries) >= maxPerShard/2 && nowSec-sh.lastPruneSec >= 30 {
+		sh.lastPruneSec = nowSec
 		cutoff := nowSec - MaxClockSkewSec - 60
-		for k, ts := range c.entries {
+		for k, ts := range sh.entries {
 			if ts < cutoff {
-				delete(c.entries, k)
+				delete(sh.entries, k)
 			}
 		}
 	}
 
-	// O(1) кольцевое вытеснение при достижении жёсткого потолка MaxNonceEntries.
-	if len(c.ring) < MaxNonceEntries {
-		c.ring = append(c.ring, nonce)
+	// O(1) кольцевое вытеснение при достижении жёсткого потолка на шард.
+	if len(sh.ring) < maxPerShard {
+		sh.ring = append(sh.ring, nonce)
 	} else {
-		old := c.ring[c.head]
-		delete(c.entries, old)
-		c.ring[c.head] = nonce
-		c.head = (c.head + 1) % MaxNonceEntries
+		old := sh.ring[sh.head]
+		delete(sh.entries, old)
+		sh.ring[sh.head] = nonce
+		sh.head = (sh.head + 1) % maxPerShard
 	}
-	c.entries[nonce] = nowSec
+	sh.entries[nonce] = nowSec
 	return true
 }
 
 func (c *NonceCache) Size() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
+	total := 0
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+		total += len(c.shards[i].entries)
+		c.shards[i].mu.Unlock()
+	}
+	return total
 }
 
 func GenerateX25519Keypair() (privHex, pubHex string, err error) {
@@ -258,12 +300,25 @@ func ParseUserPSK(hexStr string) ([32]byte, [8]byte, error) {
 	return psk, id, nil
 }
 
-func computePerSessionUserTag(ephPub []byte, userID [8]byte) [UserTagSize]byte {
-	mac := hmac.New(sha256.New, ephPub)
-	mac.Write(userID[:])
+// deriveUserIDMask выводит одноразовую 8-байтовую маску из общего секрета X25519 + ephPub + nonce.
+// Позволяет серверу расшифровать userID за 1 операцию ECDH и найти пользователя в map за O(1),
+// сохраняя полную неразличимость байтов на проводе для пассивного наблюдателя.
+func deriveUserIDMask(shared, ephPub, nonce []byte) [UserTagSize]byte {
+	mac := hmac.New(sha256.New, shared)
+	mac.Write([]byte("vsm-v2-uid-mask:"))
+	mac.Write(ephPub)
+	mac.Write(nonce)
 	sum := mac.Sum(nil)
+	var mask [UserTagSize]byte
+	copy(mask[:], sum[:UserTagSize])
+	return mask
+}
+
+func maskUserID(userID [8]byte, mask [UserTagSize]byte) [UserTagSize]byte {
 	var out [UserTagSize]byte
-	copy(out[:], sum[:UserTagSize])
+	for i := 0; i < UserTagSize; i++ {
+		out[i] = userID[i] ^ mask[i]
+	}
 	return out
 }
 
@@ -301,7 +356,8 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 	}
 
 	ephPub := ephPriv.PublicKey().Bytes()
-	userTag := computePerSessionUserTag(ephPub, userID)
+	uidMask := deriveUserIDMask(shared, ephPub, nonce[:])
+	userTag := maskUserID(userID, uidMask)
 	hsKey, c2sKey, s2cKey, err = deriveKeys(shared, psk[:], ephPub, nonce[:])
 	if err != nil {
 		return nil, nil, nil, nil, nonce, err
@@ -348,30 +404,28 @@ func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *User
 	}
 
 	ephPubBytes := packet[:EphPubSize]
-	userTag := packet[EphPubSize : EphPubSize+UserTagSize]
+	maskedUserID := packet[EphPubSize : EphPubSize+UserTagSize]
 	var nonce [NonceSize]byte
 	copy(nonce[:], packet[EphPubSize+UserTagSize:EphPubSize+UserTagSize+NonceSize])
 	ct := packet[EphPubSize+UserTagSize+NonceSize:]
 
-	users := reg.Snapshot()
-	var matchedUser *UserKey
-	// Полный проход без раннего break устраняет timing-утечку позиции пользователя в реестре.
-	for _, u := range users {
-		expectedTag := computePerSessionUserTag(ephPubBytes, u.ID)
-		if hmac.Equal(userTag, expectedTag[:]) {
-			matchedUser = u
-		}
-	}
-	if matchedUser == nil {
-		return nil, nil, ErrAuthFailed
-	}
-
+	// O(1) аутентификация: сначала один X25519 ECDH (~60 мкс), затем XOR-демаскировка userID и map lookup.
 	ephPub, err := ecdh.X25519().NewPublicKey(ephPubBytes)
 	if err != nil {
 		return nil, nil, ErrInvalidPacket
 	}
 	shared, err := serverPriv.ECDH(ephPub)
 	if err != nil {
+		return nil, nil, ErrAuthFailed
+	}
+
+	uidMask := deriveUserIDMask(shared, ephPubBytes, nonce[:])
+	var rawTag [UserTagSize]byte
+	copy(rawTag[:], maskedUserID)
+	candidateID := maskUserID(rawTag, uidMask)
+
+	matchedUser, ok := reg.LookupByID(candidateID)
+	if !ok || matchedUser == nil {
 		return nil, nil, ErrAuthFailed
 	}
 

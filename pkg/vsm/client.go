@@ -351,6 +351,11 @@ func (c *Client) maybeScalePool(activeSlotCount int, minLoad int) {
 		if visit == nil || ctx == nil || ctx.Err() != nil {
 			return
 		}
+		// Естественный разброс перед открытием доп. слота под нагрузкой (без резкого веера WSS)
+		camouflage.SleepJitter(ctx, 250, 900)
+		if ctx.Err() != nil {
+			return
+		}
 		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		slot, err := c.dialOneTunnel(dCtx, visit)
 		cancel()
