@@ -317,13 +317,13 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 		tsSec = time.Now().Unix()
 	}
 
-	var padLenByte [1]byte
-	_, _ = rand.Read(padLenByte[:])
-	padLen := 16 + int(padLenByte[0]%48)
+	var padRand [2]byte
+	_, _ = rand.Read(padRand[:])
+	padLen := 16 + int(binary.BigEndian.Uint16(padRand[:])%497) // 16..512 байт случайного паддинга
 
 	plain := make([]byte, 9+padLen)
 	binary.BigEndian.PutUint64(plain[0:8], uint64(tsSec))
-	plain[8] = byte(padLen)
+	plain[8] = byte(padLen & 0xff)
 	_, _ = rand.Read(plain[9:])
 
 	aad := make([]byte, EphPubSize+UserTagSize)
@@ -343,7 +343,7 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 // VerifyClientHandshake проверяет первый бинарный пакет и возвращает сессионные AEAD и Ack-пакет.
 func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *UserRegistry, replay *NonceCache) (*SessionKeys, []byte, error) {
 	minLen := EphPubSize + UserTagSize + NonceSize + chacha20poly1305.Overhead + 9
-	if len(packet) < minLen || len(packet) > 512 {
+	if len(packet) < minLen || len(packet) > 1024 {
 		return nil, nil, ErrInvalidPacket
 	}
 
@@ -425,9 +425,9 @@ func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *User
 	copy(ackNonce[:], nonce[:])
 	ackNonce[0] ^= 0xff
 
-	var padLenB [1]byte
+	var padLenB [2]byte
 	_, _ = rand.Read(padLenB[:])
-	ackPadLen := 16 + int(padLenB[0]%32)
+	ackPadLen := 16 + int(binary.BigEndian.Uint16(padLenB[:])%497) // 16..512 байт случайного паддинга
 	ackPlain := make([]byte, 8+ackPadLen)
 	binary.BigEndian.PutUint64(ackPlain[0:8], uint64(nowSec))
 	_, _ = rand.Read(ackPlain[8:])

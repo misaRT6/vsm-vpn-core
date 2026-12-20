@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"strconv"
 	"sync"
@@ -27,14 +28,15 @@ const (
 	AddrIPv6   byte = 0x04
 
 	MinWSChunkSize      = 4200
-	MaxWSChunkSize      = 14800
+	MaxWSChunkSize      = 16300
+	FullTLSRecordBytes  = 16384
 	FrameHdrSize        = 2
 	MaxWSFrameReadLimit = 256 * 1024 // 256 KiB защита от OOM DoS по WebSocket
 )
 
 var CopyBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 64*1024)
+		b := make([]byte, 128*1024)
 		return &b
 	},
 }
@@ -62,6 +64,9 @@ type AEADWSConn struct {
 	recvNonce  [NonceSize]byte
 	writeMu    sync.Mutex
 	readMu     sync.Mutex
+	plainBuf   []byte
+	sealBuf    []byte
+	padRNG     *mathrand.ChaCha8
 	readBuf    []byte
 	readOffset int
 	writeCount atomic.Uint64
@@ -90,10 +95,16 @@ func NewAEADWSConn(ws *websocket.Conn, isClient bool, keys *SessionKeys) *AEADWS
 
 	ws.SetReadLimit(MaxWSFrameReadLimit)
 
+	var rngSeed [32]byte
+	_, _ = rand.Read(rngSeed[:])
+
 	c := &AEADWSConn{
 		ws:       ws,
 		sendAEAD: sendA,
 		recvAEAD: recvA,
+		plainBuf: make([]byte, 0, FullTLSRecordBytes+512),
+		sealBuf:  make([]byte, 0, FullTLSRecordBytes+512),
+		padRNG:   mathrand.NewChaCha8(rngSeed),
 		stopHB:   make(chan struct{}),
 	}
 	c.sendNonce[0] = sPref
@@ -131,14 +142,24 @@ func (c *AEADWSConn) runJitterHeartbeat() {
 	}
 }
 
+func (c *AEADWSConn) fastRandInt(min, max int) int {
+	if max <= min {
+		return min
+	}
+	return min + int(c.padRNG.Uint64()%uint64(max-min+1))
+}
+
 func (c *AEADWSConn) computePadLen(dataLen int, seq uint64) int {
 	// Первые 12 пакетов сессии (где идёт TLS ClientHello ~517B внутри туннеля) и мелкие пакеты (<512B)
 	// маскируем агрессивнее, чтобы сломать ML-классификаторы "TLS-in-TLS".
 	if seq < 12 || dataLen < 512 {
-		return cryptoRandInt(32, 320)
+		return c.fastRandInt(32, 320)
 	}
-	// На тяжёлом скачивании добавляем случайный сдвиг, не роняя пропускную способность
-	return cryptoRandInt(16, 192)
+	// Если пакет уже нацелен на полный 16 КБ TLS-рекорд — добавляем минимальный сдвиг, чтобы не дробить рекорд
+	if dataLen >= 16200 {
+		return c.fastRandInt(0, 48)
+	}
+	return c.fastRandInt(16, 160)
 }
 
 func (c *AEADWSConn) sendFrame(chunk []byte, forcedPad int) error {
@@ -159,18 +180,24 @@ func (c *AEADWSConn) sendFrame(chunk []byte, forcedPad int) error {
 	}
 
 	plainLen := FrameHdrSize + len(chunk) + padLen
-	plain := make([]byte, plainLen)
+	if cap(c.plainBuf) < plainLen {
+		c.plainBuf = make([]byte, plainLen)
+	}
+	plain := c.plainBuf[:plainLen]
 	binary.BigEndian.PutUint16(plain[0:2], uint16(len(chunk)))
 	copy(plain[2:], chunk)
 	if padLen > 0 {
-		_, _ = rand.Read(plain[2+len(chunk):])
+		_, _ = c.padRNG.Read(plain[2+len(chunk):])
 	}
 
 	binary.LittleEndian.PutUint64(c.sendNonce[4:12], c.sendSeq)
 	c.sendSeq++
 
-	out := make([]byte, 0, plainLen+c.sendAEAD.Overhead())
-	sealed := c.sendAEAD.Seal(out, c.sendNonce[:], plain, nil)
+	needSeal := plainLen + c.sendAEAD.Overhead()
+	if cap(c.sealBuf) < needSeal {
+		c.sealBuf = make([]byte, 0, needSeal)
+	}
+	sealed := c.sendAEAD.Seal(c.sealBuf[:0], c.sendNonce[:], plain, nil)
 	if err := c.ws.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
 		return err
 	}
@@ -235,12 +262,25 @@ func (c *AEADWSConn) Read(p []byte) (int, error) {
 func (c *AEADWSConn) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
-		limit := cryptoRandInt(MinWSChunkSize, MaxWSChunkSize)
-		chunk := p
-		if len(chunk) > limit {
-			chunk = p[:limit]
+		var chunk []byte
+		forcedPad := -1
+		if len(p) >= MaxWSChunkSize && c.writeCount.Load() >= 12 && mathrand.IntN(4) != 0 {
+			// 75% крупных блоков отправляем полным 16 384 B TLS-рекордом (профиль реального HTTPS/HLS видеопотока)
+			// С учётом заголовка WS-фрейма (8 B), FrameHdr (2 B) и AEAD Overhead (16 B) -> ровно 16 384 B TLS AppData
+			targetChunk := FullTLSRecordBytes - 26
+			if targetChunk > len(p) {
+				targetChunk = len(p)
+			}
+			chunk = p[:targetChunk]
+			forcedPad = 0
+		} else {
+			limit := MinWSChunkSize + mathrand.IntN(MaxWSChunkSize-MinWSChunkSize+1)
+			chunk = p
+			if len(chunk) > limit {
+				chunk = p[:limit]
+			}
 		}
-		if err := c.sendFrame(chunk, -1); err != nil {
+		if err := c.sendFrame(chunk, forcedPad); err != nil {
 			return total, err
 		}
 		total += len(chunk)

@@ -26,7 +26,9 @@ import (
 	"vsm-core/pkg/proto"
 )
 
-const MaxStreamsPerSession = 512
+const MaxStreamsPerSession = 1024
+
+var wsServerWritePool = sync.Pool{}
 
 type PanelSettings struct {
 	Enabled      bool   `json:"enabled"`
@@ -502,8 +504,9 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 
 	// Защищённый CheckOrigin: разрешаем same-origin или пустой Origin, блокируем сторонние сайты.
 	s.wsUpgrader = websocket.Upgrader{
-		ReadBufferSize:  64 * 1024,
-		WriteBufferSize: 64 * 1024,
+		ReadBufferSize:  128 * 1024,
+		WriteBufferSize: 128 * 1024,
+		WriteBufferPool: &wsServerWritePool,
 		CheckOrigin: func(r *http.Request) bool {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			if origin == "" {
@@ -1000,13 +1003,9 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 
-	kaSec := tuning.YamuxKeepAliveSec
-	if kaSec <= 0 {
-		kaSec = 47
-	}
 	winMB := tuning.YamuxWindowMB
 	if winMB <= 0 {
-		winMB = 4
+		winMB = 16
 	}
 	maxStr := tuning.MaxStreamsPerSession
 	if maxStr <= 0 {
@@ -1018,10 +1017,11 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ymCfg := yamux.DefaultConfig()
-	ymCfg.EnableKeepAlive = true
-	ymCfg.KeepAliveInterval = time.Duration(kaSec) * time.Second
+	// Отключаем периодический yamux keepalive (устраняет 47-секундный пик в простое — живучесть держит рандомный jitterHeartbeat)
+	ymCfg.EnableKeepAlive = false
 	ymCfg.ConnectionWriteTimeout = 30 * time.Second
 	ymCfg.MaxStreamWindowSize = uint32(winMB) * 1024 * 1024
+	ymCfg.AcceptBacklog = 1024
 	ymCfg.LogOutput = io.Discard
 
 	sess, err := yamux.Server(aeadConn, ymCfg)

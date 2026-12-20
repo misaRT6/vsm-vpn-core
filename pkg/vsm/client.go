@@ -51,13 +51,15 @@ type Client struct {
 	userID    [8]byte
 	browser   *camouflage.BrowserEngine
 
-	mu        sync.RWMutex
-	slots     []*poolSlot
-	curVisit  *camouflage.SessionContext
-	vpnBytes  atomic.Int64
-	rrCounter atomic.Uint64
-	cancel    context.CancelFunc
-	closed    atomic.Bool
+	mu         sync.RWMutex
+	slots      []*poolSlot
+	curVisit   *camouflage.SessionContext
+	vpnBytes   atomic.Int64
+	rrCounter  atomic.Uint64
+	scalingUp  atomic.Bool
+	runCtx     context.Context
+	cancel     context.CancelFunc
+	closed     atomic.Bool
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -74,7 +76,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	if cfg.PoolSize <= 0 {
-		cfg.PoolSize = 3
+		// Стартуем с 1 стелс-слота, но под многопоточной нагрузкой лениво масштабируемся до 6 слотов
+		cfg.PoolSize = 6
 	}
 	if cfg.RotationMinutes <= 0 {
 		cfg.RotationMinutes = 35
@@ -128,11 +131,11 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 
 	aeadConn := proto.NewAEADWSConn(ws, true, keys)
 	ymCfg := yamux.DefaultConfig()
-	// Редкий fallback keepalive; основной шум/keepalive делает рандомный jitter в AEADWSConn
-	ymCfg.EnableKeepAlive = true
-	ymCfg.KeepAliveInterval = 47 * time.Second
+	// Отключаем периодический yamux keepalive (устраняет 47-секундный пик в простое — живучесть держит рандомный jitterHeartbeat)
+	ymCfg.EnableKeepAlive = false
 	ymCfg.ConnectionWriteTimeout = 30 * time.Second
-	ymCfg.MaxStreamWindowSize = 4 * 1024 * 1024
+	ymCfg.MaxStreamWindowSize = 16 * 1024 * 1024
+	ymCfg.AcceptBacklog = 1024
 	ymCfg.LogOutput = io.Discard
 
 	ymSess, err := yamux.Client(aeadConn, ymCfg)
@@ -146,6 +149,7 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 func (c *Client) Start(parentCtx context.Context) error {
 	runCtx, cancel := context.WithCancel(parentCtx)
 	c.mu.Lock()
+	c.runCtx = runCtx
 	c.cancel = cancel
 	c.mu.Unlock()
 
@@ -168,42 +172,20 @@ func (c *Client) Start(parentCtx context.Context) error {
 	c.curVisit = visit
 	c.mu.Unlock()
 
-	var wg sync.WaitGroup
-	var slotsMu sync.Mutex
-	var created []*poolSlot
-	var firstErr error
-
-	for i := 0; i < c.cfg.PoolSize; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			if idx > 0 {
-				camouflage.SleepJitter(initCtx, 60*idx, 180*idx)
-			}
-			slot, err := c.dialOneTunnel(initCtx, visit)
-			slotsMu.Lock()
-			defer slotsMu.Unlock()
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				return
-			}
-			created = append(created, slot)
-		}(i)
-	}
-	wg.Wait()
-
-	if len(created) == 0 {
+	// Анти-DPI: на старте открываем ровно 1 WSS-соединение (как обычный браузерный чат),
+	// без подозрительного веера из 4 параллельных WSS за 500 мс.
+	// Остальные слоты до cfg.PoolSize поднимаются лениво по реальной нагрузке (maybeScalePool).
+	slot, err := c.dialOneTunnel(initCtx, visit)
+	if err != nil {
 		cancel()
-		return fmt.Errorf("failed to open any tunnel: %w", firstErr)
+		return fmt.Errorf("failed to open initial tunnel: %w", err)
 	}
 
 	c.mu.Lock()
-	c.slots = created
+	c.slots = []*poolSlot{slot}
 	c.mu.Unlock()
 
-	log.Printf("[vsm-client] поднято %d/%d скоростных потоков на #%s", len(created), c.cfg.PoolSize, visit.Channel)
+	log.Printf("[vsm-client] поднят базовый слот 1/%d на #%s (авто-масштабирование по нагрузке)", c.cfg.PoolSize, visit.Channel)
 
 	go c.maintainPool(runCtx)
 	go c.browser.RunEcoCache(runCtx, c.getVisit, &c.vpnBytes)
@@ -301,21 +283,17 @@ func (c *Client) maintainPool(ctx context.Context) {
 			healthy = append(healthy, s)
 		}
 
+		// В простое поддерживаем минимум 1 живой слот (без веера из 4 WSS), а дополнительные слоты
+		// поднимаются лениво через maybeScalePool при реальной многопоточной нагрузке.
 		var newlyDialed []*poolSlot
-		if len(healthy) < c.cfg.PoolSize && visit != nil && !c.closed.Load() {
-			deficit := c.cfg.PoolSize - len(healthy)
-			for i := 0; i < deficit; i++ {
-				if ctx.Err() != nil {
-					break
-				}
-				dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				slot, err := c.dialOneTunnel(dCtx, visit)
-				cancel()
-				if err == nil {
-					healthy = append(healthy, slot)
-					newlyDialed = append(newlyDialed, slot)
-					needSave = true
-				}
+		if len(healthy) < 1 && visit != nil && !c.closed.Load() {
+			dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			slot, err := c.dialOneTunnel(dCtx, visit)
+			cancel()
+			if err == nil {
+				healthy = append(healthy, slot)
+				newlyDialed = append(newlyDialed, slot)
+				needSave = true
 			}
 		}
 
@@ -353,6 +331,41 @@ func (c *countingConn) Write(p []byte) (int, error) {
 		c.counter.Add(int64(n))
 	}
 	return n, err
+}
+
+// maybeScalePool лениво добавляет 1 новый WSS-слот при росте многопоточной нагрузки,
+// растягивая открытие по времени (без подозрительного веера соединений на старте).
+func (c *Client) maybeScalePool(activeSlotCount int, minLoad int) {
+	if c.closed.Load() || activeSlotCount >= c.cfg.PoolSize || minLoad < 2 {
+		return
+	}
+	if !c.scalingUp.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer c.scalingUp.Store(false)
+		c.mu.RLock()
+		visit := c.curVisit
+		ctx := c.runCtx
+		c.mu.RUnlock()
+		if visit == nil || ctx == nil || ctx.Err() != nil {
+			return
+		}
+		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		slot, err := c.dialOneTunnel(dCtx, visit)
+		cancel()
+		if err != nil {
+			return
+		}
+		c.mu.Lock()
+		if !c.closed.Load() && len(c.slots) < c.cfg.PoolSize {
+			c.slots = append(c.slots, slot)
+			c.mu.Unlock()
+		} else {
+			c.mu.Unlock()
+			_ = slot.sess.Close()
+		}
+	}()
 }
 
 // OpenTargetStream открывает TCP или UDP поток через наименее нагруженный слот пула.
@@ -394,6 +407,9 @@ func (c *Client) OpenTargetStream(cmd byte, host string, port uint16) (net.Conn,
 		}
 		if bestIdx < 0 {
 			break
+		}
+		if attempt == 0 && len(slots) < c.cfg.PoolSize && bestLoad >= 2 {
+			c.maybeScalePool(len(slots), bestLoad)
 		}
 		tried[bestIdx] = true
 		stream, err := slots[bestIdx].sess.OpenStream()

@@ -156,50 +156,33 @@ func (f *fragConn) Write(p []byte) (int, error) {
 		maxInt = minInt + 8
 	}
 
-	// Умная SNI-разрезка: разрезаем точно сквозь домен SNI на 3–5 крупных фрагментов
-	// (не создаём подозрительный шторм из 80 мелких пакетов по 10 байт)
+	// Аккуратная 2-сегментная SNI-разрезка: режем ровно 1 раз посередине SNI (2 сегмента вместо 10 мелких),
+	// чтобы не создавать сигнатуру агрессивной фрагментации (Zapret/GoodbyeDPI).
 	var chunks [][]byte
 	if f.serverName != "" {
 		if idx := bytes.Index(p, []byte(f.serverName)); idx > 10 && idx+len(f.serverName) < len(p) {
 			splitMid := idx + len(f.serverName)/2
-			part1 := splitMid / 2
-			if part1 < 24 {
-				part1 = 24
-			}
-			chunks = append(chunks, p[:part1], p[part1:splitMid])
-			rem := p[splitMid:]
-			for len(rem) > 220 {
-				cut := randRange(120, 220)
-				if cut >= len(rem) {
-					break
-				}
-				chunks = append(chunks, rem[:cut])
-				rem = rem[cut:]
-			}
-			if len(rem) > 0 {
-				chunks = append(chunks, rem)
-			}
+			chunks = append(chunks, p[:splitMid], p[splitMid:])
 		}
 	}
 
+	if len(chunks) == 0 && len(p) > 64 {
+		mid := randRange(len(p)/3, (len(p)*2)/3)
+		chunks = append(chunks, p[:mid], p[mid:])
+	}
 	if len(chunks) == 0 {
-		minLen := f.cfg.LengthMin
-		maxLen := f.cfg.LengthMax
-		if minLen <= 0 {
-			minLen = 40
-		}
-		if maxLen < minLen {
-			maxLen = minLen + 80
-		}
-		rem := p
-		for len(rem) > 0 {
-			sz := randRange(minLen, maxLen)
-			if sz > len(rem) {
-				sz = len(rem)
-			}
-			chunks = append(chunks, rem[:sz])
-			rem = rem[sz:]
-		}
+		chunks = append(chunks, p)
+	}
+
+	// Короткая естественная задержка (1–3 мс) между 2 сегментами
+	if minInt > 3 {
+		minInt = 1
+	}
+	if maxInt > 4 {
+		maxInt = 3
+	}
+	if maxInt < minInt {
+		maxInt = minInt + 1
 	}
 
 	written := 0
@@ -863,8 +846,9 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 20 * time.Second,
-		ReadBufferSize:   64 * 1024,
-		WriteBufferSize:  32 * 1024,
+		ReadBufferSize:   128 * 1024,
+		WriteBufferSize:  128 * 1024,
+		WriteBufferPool:  &wsWriteBufPool,
 		NetDialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 			return e.dialRawTCP(c, network, addr)
 		},
@@ -960,6 +944,8 @@ func SleepJitter(ctx context.Context, minMs, maxMs int) bool {
 		return true
 	}
 }
+
+var wsWriteBufPool = sync.Pool{}
 
 // Sanity check TLS config type usage
 var _ = tls.Client
