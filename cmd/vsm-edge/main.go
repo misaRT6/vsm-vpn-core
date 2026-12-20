@@ -210,7 +210,10 @@ func main() {
 	go func() {
 		log.Printf("[vsm-edge] listening on %s -> decoy %s (ws: %s, users: %d)", cfg.ListenAddr, cfg.RelayUpstream, cfg.WSPathPrefix, len(cfg.Users))
 		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
-			srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			srv.TLSConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"h2", "http/1.1"},
+			}
 			errCh <- srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
 		} else {
 			errCh <- srv.ListenAndServe()

@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +25,7 @@ import (
 type ClientConfig struct {
 	SocksListen     string            `json:"socksListen"`
 	HTTPListen      string            `json:"httpListen"`
+	Transport       string            `json:"transport,omitempty"` // "xhttp" (default/auto) | "ws"
 	PoolSize        int               `json:"poolSize"`
 	ServerPubHex    string            `json:"serverPubHex"`
 	UserPSKHex      string            `json:"userPskHex"`
@@ -55,9 +58,10 @@ type Client struct {
 	slots      []*poolSlot
 	curVisit   *camouflage.SessionContext
 	vpnBytes   atomic.Int64
-	rrCounter  atomic.Uint64
-	scalingUp  atomic.Bool
-	runCtx     context.Context
+	rrCounter     atomic.Uint64
+	scalingUp     atomic.Bool
+	xhttpDisabled atomic.Bool
+	runCtx        context.Context
 	cancel     context.CancelFunc
 	closed     atomic.Bool
 }
@@ -95,7 +99,132 @@ func (c *Client) SetRawDialer(fn func(ctx context.Context, network, addr string)
 	c.browser.SetRawDialer(fn)
 }
 
-func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
+func (c *Client) wrapYamuxClient(aeadConn net.Conn) (*poolSlot, error) {
+	ymCfg := yamux.DefaultConfig()
+	// Отключаем периодический yamux keepalive (устраняет 47-секундный пик в простое — живучесть держит рандомный jitterHeartbeat)
+	ymCfg.EnableKeepAlive = false
+	ymCfg.ConnectionWriteTimeout = 30 * time.Second
+	ymCfg.MaxStreamWindowSize = 16 * 1024 * 1024
+	ymCfg.AcceptBacklog = 1024
+	ymCfg.LogOutput = io.Discard
+
+	ymSess, err := yamux.Client(aeadConn, ymCfg)
+	if err != nil {
+		_ = aeadConn.Close()
+		return nil, err
+	}
+	return &poolSlot{sess: ymSess, createdAt: time.Now()}, nil
+}
+
+func (c *Client) dialOneXHTTPTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
+	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.CurrentServerTimeMs())
+	if err != nil {
+		return nil, err
+	}
+	ephPub := pkt[:proto.EphPubSize]
+
+	pr, pw := io.Pipe()
+	streamCtx, cancelStream := context.WithCancel(c.runCtx)
+	if c.runCtx == nil {
+		streamCtx, cancelStream = context.WithCancel(context.Background())
+	}
+
+	// Пишем handshake в pipe асинхронно, чтобы HTTP/2 POST сразу отправил его в первом DATA-фрейме.
+	hsErrCh := make(chan error, 1)
+	go func() {
+		hsErrCh <- proto.WriteXHTTPHandshakeFrame(pw, pkt)
+	}()
+
+	type dialRes struct {
+		resp *http.Response
+		err  error
+	}
+	resCh := make(chan dialRes, 1)
+	go func() {
+		resp, err := c.browser.DialXHTTP(streamCtx, visit, pr)
+		resCh <- dialRes{resp: resp, err: err}
+	}()
+
+	var resp *http.Response
+	select {
+	case <-ctx.Done():
+		cancelStream()
+		_ = pw.Close()
+		return nil, ctx.Err()
+	case r := <-resCh:
+		if r.err != nil {
+			cancelStream()
+			_ = pw.Close()
+			return nil, r.err
+		}
+		resp = r.resp
+	}
+
+	if hsErr := <-hsErrCh; hsErr != nil {
+		cancelStream()
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		return nil, hsErr
+	}
+
+	// Читаем серверный ACK-фрейм с таймаутом
+	type ackRes struct {
+		data []byte
+		err  error
+	}
+	ackCh := make(chan ackRes, 1)
+	go func() {
+		d, err := proto.ReadXHTTPHandshakeFrame(resp.Body, 4096)
+		ackCh <- ackRes{data: d, err: err}
+	}()
+
+	var ackData []byte
+	select {
+	case <-ctx.Done():
+		cancelStream()
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		return nil, ctx.Err()
+	case <-time.After(15 * time.Second):
+		cancelStream()
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		return nil, errors.New("xhttp handshake ack timeout")
+	case ar := <-ackCh:
+		if ar.err != nil {
+			cancelStream()
+			_ = pw.Close()
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("xhttp handshake ack failed: %w", ar.err)
+		}
+		ackData = ar.data
+	}
+
+	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce)
+	if err != nil {
+		cancelStream()
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		return nil, err
+	}
+
+	aeadConn := proto.NewAEADStreamConn(
+		resp.Body,
+		pw,
+		nil,
+		func() error {
+			cancelStream()
+			_ = pw.Close()
+			return resp.Body.Close()
+		},
+		c.cfg.Camouflage.BaseURL,
+		true,
+		keys,
+	)
+	return c.wrapYamuxClient(aeadConn)
+}
+
+func (c *Client) dialOneWSTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
 	ws, err := c.browser.DialWSS(ctx, visit)
 	if err != nil {
 		return nil, err
@@ -130,20 +259,29 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 	}
 
 	aeadConn := proto.NewAEADWSConn(ws, true, keys)
-	ymCfg := yamux.DefaultConfig()
-	// Отключаем периодический yamux keepalive (устраняет 47-секундный пик в простое — живучесть держит рандомный jitterHeartbeat)
-	ymCfg.EnableKeepAlive = false
-	ymCfg.ConnectionWriteTimeout = 30 * time.Second
-	ymCfg.MaxStreamWindowSize = 16 * 1024 * 1024
-	ymCfg.AcceptBacklog = 1024
-	ymCfg.LogOutput = io.Discard
+	return c.wrapYamuxClient(aeadConn)
+}
 
-	ymSess, err := yamux.Client(aeadConn, ymCfg)
-	if err != nil {
-		_ = aeadConn.Close()
+func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
+	tr := strings.ToLower(strings.TrimSpace(c.cfg.Transport))
+	if tr == "ws" || tr == "websocket" {
+		return c.dialOneWSTunnel(ctx, visit)
+	}
+	// В авто-режиме ("" / "auto"), если уже известно что сервер без HTTP/2 или XHTTP отклонён,
+	// сразу идём в WSS без лишнего TCP-подключения.
+	if tr != "xhttp" && tr != "h2" && (c.xhttpDisabled.Load() || !c.browser.SupportsH2()) {
+		return c.dialOneWSTunnel(ctx, visit)
+	}
+	slot, err := c.dialOneXHTTPTunnel(ctx, visit)
+	if err == nil {
+		return slot, nil
+	}
+	if tr == "xhttp" || tr == "h2" {
 		return nil, err
 	}
-	return &poolSlot{sess: ymSess, createdAt: time.Now()}, nil
+	c.xhttpDisabled.Store(true)
+	log.Printf("[VSM] XHTTP unavailable (%v), falling back to WSS", err)
+	return c.dialOneWSTunnel(ctx, visit)
 }
 
 func (c *Client) Start(parentCtx context.Context) error {

@@ -79,7 +79,8 @@ type SiteProfile struct {
 	AssetPaths        []string          `json:"assetPaths,omitempty"`
 	MaxAutoLinks      int               `json:"maxAutoLinks,omitempty"`
 	MaxAssetsPerPage  int               `json:"maxAssetsPerPage,omitempty"`
-	WSPath            string            `json:"wsPath,omitempty"` // напр. "/ws/events", "/api/v2/stream/{item}", "/live/chat/{channel}"
+	WSPath            string            `json:"wsPath,omitempty"`    // напр. "/ws/events", "/live/chat/{channel}"
+	XHTTPPath         string            `json:"xhttpPath,omitempty"` // напр. "/live/hls/stream/{channel}/chunk-{seq}.ts"
 	AcceptLanguage    string            `json:"acceptLanguage,omitempty"`
 	CustomHeaders     map[string]string `json:"customHeaders,omitempty"`
 }
@@ -200,18 +201,54 @@ func (f *fragConn) Write(p []byte) (int, error) {
 }
 
 type BrowserEngine struct {
-	cfg        Config
-	parsedBase *url.URL
-	cachedIP   string
-	cachedIPAt time.Time
-	ipMu       sync.RWMutex
-	httpClient *http.Client
-	dohClient  *http.Client
-	rawDialFn  func(ctx context.Context, network, addr string) (net.Conn, error)
+	cfg           Config
+	parsedBase    *url.URL
+	cachedIP      string
+	cachedIPAt    time.Time
+	ipMu          sync.RWMutex
+	httpClient    *http.Client
+	xhttpClient   *http.Client
+	dohClient     *http.Client
+	h2Unsupported atomic.Bool
+	rawDialFn     func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (e *BrowserEngine) SetRawDialer(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
 	e.rawDialFn = fn
+}
+
+// SupportsH2 сообщает, поддерживает ли целевой сервер HTTP/2 (ALPN h2).
+func (e *BrowserEngine) SupportsH2() bool {
+	return e.parsedBase != nil && e.parsedBase.Scheme == "https" && !e.h2Unsupported.Load()
+}
+
+var errFallbackH1 = errors.New("server negotiated http/1.1")
+
+type utlsRoundTripper struct {
+	h2            *http2.Transport
+	h1            *http.Transport
+	h2Unsupported *atomic.Bool
+}
+
+func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "https" && (rt.h2Unsupported == nil || !rt.h2Unsupported.Load()) {
+		resp, err := rt.h2.RoundTrip(req)
+		if err == nil {
+			return resp, nil
+		}
+		if !errors.Is(err, errFallbackH1) {
+			return nil, err
+		}
+		// Запоминаем, что сервер не анонсирует h2 — все последующие запросы сразу идут по HTTP/1.1 keep-alive.
+		if rt.h2Unsupported != nil {
+			rt.h2Unsupported.Store(true)
+		}
+		// Для streaming-тела (io.Pipe) нельзя повторять запрос на h1 после закрытия тела в h2.
+		if req.Body != nil && req.GetBody == nil {
+			return nil, err
+		}
+	}
+	return rt.h1.RoundTrip(req)
 }
 
 func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
@@ -237,20 +274,43 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		parsedBase: u,
 	}
 
-	tr := &http.Transport{
-		ForceAttemptHTTP2:   true,
+	h2Tr := &http2.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			conn, err := eng.dialHTTPS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if uc, ok := conn.(*utls.UConn); ok {
+				if uc.ConnectionState().NegotiatedProtocol != "h2" {
+					_ = uc.Close()
+					return nil, errFallbackH1
+				}
+			}
+			return conn, nil
+		},
+	}
+
+	h1Tr := &http.Transport{
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second,
 		DialContext:         eng.dialRawTCP,
-		DialTLSContext:      eng.dialHTTPS,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = eng.parsedBase.Hostname()
+			}
+			return eng.dialUTLS(ctx, host, addr, []string{"http/1.1"})
+		},
 	}
-	// Настраиваем http2 поддержку поверх custom DialTLSContext
-	_ = http2.ConfigureTransport(tr)
 
 	eng.httpClient = &http.Client{
-		Transport: tr,
+		Transport: &utlsRoundTripper{h2: h2Tr, h1: h1Tr, h2Unsupported: &eng.h2Unsupported},
 		Timeout:   time.Duration(cfg.HandshakeTimeoutSec) * time.Second,
+	}
+	// XHTTP-клиент работает строго поверх h2Tr без общего Timeout и без ошибочного retry на h1 с закрытым io.Pipe.
+	eng.xhttpClient = &http.Client{
+		Transport: h2Tr,
 	}
 	dohTr := &http.Transport{
 		MaxIdleConns:        4,
@@ -896,6 +956,73 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 		return nil, err
 	}
 	return conn, nil
+}
+
+// DialXHTTP открывает двунаправленный HTTP/2 XHTTP-поток на путь видео-сегмента
+// (/live/hls/stream/{channel}/chunk-{seq}.ts) поверх того же Chrome uTLS HTTP/2 соединения.
+func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, body io.Reader) (*http.Response, error) {
+	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+		return nil, errFallbackH1
+	}
+	xPath := strings.TrimSpace(e.cfg.Profile.XHTTPPath)
+	slug := "general"
+	if sess != nil && sess.Channel != "" {
+		slug = sess.Channel
+	}
+	seq := fmt.Sprintf("%d", randRange(1000, 99999))
+	if xPath == "" {
+		xPath = "/live/hls/stream/" + url.PathEscape(slug) + "/chunk-" + seq + ".ts"
+	} else {
+		xPath = strings.ReplaceAll(xPath, "{channel}", url.PathEscape(slug))
+		xPath = strings.ReplaceAll(xPath, "{item}", url.PathEscape(slug))
+		xPath = strings.ReplaceAll(xPath, "{seq}", seq)
+		if !strings.HasPrefix(xPath, "/") {
+			xPath = "/" + xPath
+		}
+	}
+	targetURL := e.parsedBase.String() + xPath
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", e.cfg.UserAgent)
+	req.Header.Set("Origin", e.parsedBase.String())
+	if sess != nil && sess.Referer != "" {
+		req.Header.Set("Referer", sess.Referer)
+	} else {
+		req.Header.Set("Referer", e.parsedBase.String()+"/")
+	}
+	req.Header.Set("Content-Type", "video/mp2t")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+	req.Header.Set("Cache-Control", "no-cache")
+	if e.isChromiumFP() {
+		req.Header.Set("Sec-CH-UA", `"Chromium";v="133", "Not(A:Brand";v="99", "Google Chrome";v="133"`)
+		req.Header.Set("Sec-CH-UA-Mobile", "?0")
+		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+	}
+	for k, v := range e.cfg.Profile.CustomHeaders {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+
+	resp, err := e.xhttpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errFallbackH1) {
+			e.h2Unsupported.Store(true)
+		}
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("xhttp rejected (status=%d proto=%s)", resp.StatusCode, resp.Proto)
+	}
+	return resp, nil
 }
 
 // RunEcoCache фоново догружает превью и .ts сегменты в рамках заданного % бюджета от VPN-трафика.
