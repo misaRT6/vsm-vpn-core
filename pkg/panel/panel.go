@@ -417,10 +417,17 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 	if prof.WSPath == "" && cfg.WSPathPrefix != "" {
 		prof.WSPath = cfg.WSPathPrefix
 	}
+	if prof.XHTTPPath == "" {
+		if cfg.XHTTPPathPrefix != "" {
+			prof.XHTTPPath = strings.TrimRight(cfg.XHTTPPathPrefix, "/") + "/{channel}/chunk-{seq}.ts"
+		} else {
+			prof.XHTTPPath = "/live/hls/stream/{channel}/chunk-{seq}.ts"
+		}
+	}
 	cd := cfg.ClientDefaults
 	poolSize := cd.PoolSize
 	if poolSize <= 0 {
-		poolSize = 4
+		poolSize = 6
 	}
 	rotMin := cd.RotationMinutes
 	if rotMin <= 0 {
@@ -432,7 +439,7 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 	}
 	frag := cd.TLSFragment
 	if frag.LengthMin <= 0 {
-		frag = camouflage.TLSFragConfig{Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 4, IntervalMaxMs: 12}
+		frag = camouflage.TLSFragConfig{Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 1, IntervalMaxMs: 3}
 	}
 	eco := cd.EcoCache
 	if eco.MinIntervalSec <= 0 {
@@ -449,7 +456,7 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 			BaseURL:             baseURL,
 			EdgeIP:              cd.EdgeIP,
 			DoHServer:           doh,
-			HandshakeTimeoutSec: 20,
+			HandshakeTimeoutSec: 35,
 			UserAgent:           camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint),
 			UTLSFingerprint:     defaultStr(cd.UTLSFingerprint, "chrome"),
 			FallbackChannels:    []string{"general", "live", "news"},
@@ -931,7 +938,7 @@ func (p *Panel) handleTransport(w http.ResponseWriter, r *http.Request) {
 			tr.YamuxKeepAliveSec = 47
 		}
 		if tr.YamuxWindowMB <= 0 {
-			tr.YamuxWindowMB = 4
+			tr.YamuxWindowMB = 16
 		}
 		if tr.HandshakeTimeoutSec <= 0 {
 			tr.HandshakeTimeoutSec = 15
