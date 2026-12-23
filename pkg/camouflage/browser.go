@@ -2,6 +2,7 @@ package camouflage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -12,23 +13,27 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"github.com/gorilla/websocket"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 )
 
 const (
-	DefaultUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-	DefaultEdgeUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
-	DefaultFirefoxUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
-	DefaultSafariUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
-	DefaultIOSUA     = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+	DefaultUA            = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+	DefaultEdgeUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
+	DefaultFirefoxUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
+	DefaultSafariUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+	DefaultIOSUA         = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+	ChromeSecCHUA        = `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`
+	ChromeAcceptEncoding = "gzip, deflate, br, zstd"
 )
 
 // DefaultUAForFingerprint возвращает User-Agent, строго соответствующий выбранному uTLS-отпечатку.
@@ -304,13 +309,16 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		},
 	}
 
+	jar, _ := cookiejar.New(nil)
 	eng.httpClient = &http.Client{
 		Transport: &utlsRoundTripper{h2: h2Tr, h1: h1Tr, h2Unsupported: &eng.h2Unsupported},
+		Jar:       jar,
 		Timeout:   time.Duration(cfg.HandshakeTimeoutSec) * time.Second,
 	}
-	// XHTTP-клиент работает строго поверх h2Tr без общего Timeout и без ошибочного retry на h1 с закрытым io.Pipe.
+	// XHTTP-клиент работает строго поверх h2Tr без общего Timeout и делит CookieJar с браузером-приманкой.
 	eng.xhttpClient = &http.Client{
 		Transport: h2Tr,
+		Jar:       jar,
 	}
 	dohTr := &http.Transport{
 		MaxIdleConns:        4,
@@ -515,9 +523,10 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
 	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
 	req.Header.Set("Accept-Language", lang)
 	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`)
+		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 	}
@@ -537,8 +546,24 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	body, err := readDecodedBody(resp, 4*1024*1024)
 	return body, resp.StatusCode, err
+}
+
+func readDecodedBody(resp *http.Response, limit int64) ([]byte, error) {
+	var r io.Reader = resp.Body
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	case "gzip":
+		gr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		r = gr
+	case "br":
+		r = brotli.NewReader(resp.Body)
+	}
+	return io.ReadAll(io.LimitReader(r, limit))
 }
 
 func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string) ([]byte, int, error) {
@@ -556,9 +581,10 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
 	req.Header.Set("Accept-Language", lang)
 	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`)
+		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 	}
@@ -582,7 +608,7 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	body, err := readDecodedBody(resp, 4*1024*1024)
 	return body, resp.StatusCode, err
 }
 
@@ -797,6 +823,13 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 	return sess, nil
 }
 
+func shuffleStrings(items []string) {
+	for i := len(items) - 1; i > 0; i-- {
+		j := randRange(0, i)
+		items[i], items[j] = items[j], items[i]
+	}
+}
+
 func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionContext, error) {
 	base := e.parsedBase.String()
 	sess := &SessionContext{
@@ -804,16 +837,22 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 		ServerTimeMs: time.Now().UnixMilli(),
 	}
 
-	// 1. Главная страница + CSS (с естественной паузой парсинга HTML)
-	_, _, err := e.doBrowserGET(ctx, "/", "")
+	// 1. Главная страница (как настоящая навигация браузера) + случайный набор статики (имитация кэша браузера)
+	_, _, err := e.doPageNavigate(ctx, "/", "")
 	if err != nil {
 		return nil, fmt.Errorf("site unreachable on /: %w", err)
 	}
-	SleepJitter(ctx, 60, 180)
-	_, _, _ = e.doBrowserGET(ctx, "/css/style.css", base+"/")
+
+	homeAssets := []string{"/css/style.css", "/js/app.js", "/favicon.svg", "/live/categories"}
+	shuffleStrings(homeAssets)
+	takeHome := randRange(1, 3)
+	for i := 0; i < takeHome; i++ {
+		SleepJitter(ctx, 40, 170)
+		_, _, _ = e.doBrowserGET(ctx, homeAssets[i], base+"/")
+	}
 
 	// 2. Каталог стримов — выбираем случайный живой канал
-	SleepJitter(ctx, 50, 150)
+	SleepJitter(ctx, 50, 160)
 	catBody, code, err := e.doBrowserGET(ctx, "/live/catalog", base+"/")
 	if err == nil && code == 200 {
 		var cat struct {
@@ -844,16 +883,30 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 	sess.Referer = base + watchURL
 	sess.ThumbURL = fmt.Sprintf("/media/thumb/%s.jpg", url.PathEscape(sess.Channel))
 
-	// 3. Страница просмотра + аккаунт + смайлы + метаданные канала (берём serverTime)
-	_, _, _ = e.doBrowserGET(ctx, watchURL, base+"/")
-	SleepJitter(ctx, 80, 240)
-	_, _, _ = e.doBrowserGET(ctx, "/account/me", sess.Referer)
-	SleepJitter(ctx, 35, 110)
-	_, _, _ = e.doBrowserGET(ctx, "/live/emotes/"+url.PathEscape(sess.Channel), sess.Referer)
-	SleepJitter(ctx, 35, 110)
-	_, _, _ = e.doBrowserGET(ctx, sess.ThumbURL, base+"/")
-	SleepJitter(ctx, 40, 130)
+	// 3. Страница просмотра + случайный поднабор и порядок вспомогательных запросов
+	// (ломает детерминированный вектор длин TLS AppData на старте сессии)
+	_, _, _ = e.doPageNavigate(ctx, watchURL, base+"/")
 
+	watchExtras := []struct {
+		path string
+		ref  string
+	}{
+		{"/account/me", sess.Referer},
+		{"/live/emotes/" + url.PathEscape(sess.Channel), sess.Referer},
+		{fmt.Sprintf("%s?t=%d", sess.ThumbURL, randRange(10000, 99999)), base + "/"},
+		{"/js/player.js", sess.Referer},
+	}
+	for i := len(watchExtras) - 1; i > 0; i-- {
+		j := randRange(0, i)
+		watchExtras[i], watchExtras[j] = watchExtras[j], watchExtras[i]
+	}
+	takeWatch := randRange(1, len(watchExtras))
+	for i := 0; i < takeWatch; i++ {
+		SleepJitter(ctx, 35, 160)
+		_, _, _ = e.doBrowserGET(ctx, watchExtras[i].path, watchExtras[i].ref)
+	}
+
+	SleepJitter(ctx, 40, 140)
 	chBody, code, err := e.doBrowserGET(ctx, "/live/channel/"+url.PathEscape(sess.Channel), sess.Referer)
 	if err == nil && code == 200 {
 		var meta struct {
@@ -879,7 +932,6 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 						}
 					}
 					if len(variants) > 0 {
-						// Берём средний/низкий битрейт (последний или предпоследний) для экономного прогрева кэша
 						chosenVar := variants[len(variants)-1]
 						vBody, vCode, _ := e.doBrowserGET(ctx, chosenVar, sess.Referer)
 						if vCode == 200 {
@@ -889,6 +941,11 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 									sess.SegmentURLs = append(sess.SegmentURLs, line)
 								}
 							}
+							// С вероятностью 50% подгружаем 1 случайный реальный .ts сегмент до поднятия туннеля
+							if len(sess.SegmentURLs) > 0 && randRange(0, 1) == 1 {
+								SleepJitter(ctx, 60, 180)
+								_, _, _ = e.doBrowserGET(ctx, sess.SegmentURLs[randRange(0, len(sess.SegmentURLs)-1)], sess.Referer)
+							}
 						}
 					}
 				}
@@ -896,7 +953,7 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 		}
 	}
 
-	// Пауза на инициализацию видеоплеера и JS-чата перед открытием WebSocket (0.45–1.15 с)
+	// Пауза на инициализацию видеоплеера и JS-чата перед открытием туннеля (0.45–1.15 с)
 	SleepJitter(ctx, 450, 1150)
 	return sess, nil
 }
@@ -993,12 +1050,13 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 	} else {
 		req.Header.Set("Referer", e.parsedBase.String()+"/")
 	}
-	req.Header.Set("Content-Type", "video/mp2t")
+	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
 	req.Header.Set("Cache-Control", "no-cache")
 	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", `"Chromium";v="133", "Not(A:Brand";v="99", "Google Chrome";v="133"`)
+		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 		req.Header.Set("Sec-Fetch-Site", "same-origin")

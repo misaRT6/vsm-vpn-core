@@ -426,6 +426,13 @@ func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *User
 
 	matchedUser, ok := reg.LookupByID(candidateID)
 	if !ok || matchedUser == nil {
+		// Constant-time dummy key derivation + AEAD.Open выравнивает тайминг (убирает timing-оракул userID).
+		var dummyPSK [32]byte
+		if dHs, _, _, dErr := deriveKeys(shared, dummyPSK[:], ephPubBytes, nonce[:]); dErr == nil {
+			if dAEAD, dErr2 := chacha20poly1305.New(dHs); dErr2 == nil {
+				_, _ = dAEAD.Open(nil, nonce[:], ct, packet[:EphPubSize+UserTagSize])
+			}
+		}
 		return nil, nil, ErrAuthFailed
 	}
 
