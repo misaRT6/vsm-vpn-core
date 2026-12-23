@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	fhttp "github.com/bogdanfinn/fhttp"
+	fhttp2 "github.com/bogdanfinn/fhttp/http2"
+	butls "github.com/bogdanfinn/utls"
 	"github.com/gorilla/websocket"
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
 )
 
 const (
@@ -229,8 +231,49 @@ func (e *BrowserEngine) SupportsH2() bool {
 
 var errFallbackH1 = errors.New("server negotiated http/1.1")
 
+type fhttp2Adapter struct {
+	tr *fhttp2.Transport
+}
+
+func (a *fhttp2Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
+	freq, err := fhttp.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), req.Body)
+	if err != nil {
+		return nil, err
+	}
+	if req.Host != "" {
+		freq.Host = req.Host
+	}
+	freq.ContentLength = req.ContentLength
+	for k, vals := range req.Header {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		freq.Header[k] = cp
+	}
+	fresp, err := a.tr.RoundTrip(freq)
+	if err != nil {
+		return nil, err
+	}
+	hdr := make(http.Header, len(fresp.Header))
+	for k, vals := range fresp.Header {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		hdr[k] = cp
+	}
+	return &http.Response{
+		Status:        fresp.Status,
+		StatusCode:    fresp.StatusCode,
+		Proto:         fresp.Proto,
+		ProtoMajor:    fresp.ProtoMajor,
+		ProtoMinor:    fresp.ProtoMinor,
+		Header:        hdr,
+		Body:          fresp.Body,
+		ContentLength: fresp.ContentLength,
+		Request:       req,
+	}, nil
+}
+
 type utlsRoundTripper struct {
-	h2            *http2.Transport
+	h2            http.RoundTripper
 	h1            *http.Transport
 	h2Unsupported *atomic.Bool
 }
@@ -279,9 +322,11 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		parsedBase: u,
 	}
 
-	h2Tr := &http2.Transport{
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			conn, err := eng.dialHTTPS(ctx, network, addr)
+	rawH2Tr := &fhttp2.Transport{
+		DialTLS: func(network, addr string, _ *butls.Config) (net.Conn, error) {
+			dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			conn, err := eng.dialHTTPS(dialCtx, network, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -294,6 +339,27 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 			return conn, nil
 		},
 	}
+	// Анти-DPI: приводим первые HTTP/2 кадры (SETTINGS + WINDOW_UPDATE) и порядок псевдозаголовков
+	// к Akamai-отпечатку Chrome 133: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
+	if eng.isChromiumFP() {
+		rawH2Tr.Settings = map[fhttp2.SettingID]uint32{
+			fhttp2.SettingHeaderTableSize:   65536,
+			fhttp2.SettingEnablePush:        0,
+			fhttp2.SettingInitialWindowSize: 6291456,
+			fhttp2.SettingMaxHeaderListSize: 262144,
+		}
+		rawH2Tr.SettingsOrder = []fhttp2.SettingID{
+			fhttp2.SettingHeaderTableSize,
+			fhttp2.SettingEnablePush,
+			fhttp2.SettingInitialWindowSize,
+			fhttp2.SettingMaxHeaderListSize,
+		}
+		rawH2Tr.ConnectionFlow = 15663105
+		rawH2Tr.HeaderTableSize = 65536
+		rawH2Tr.InitialWindowSize = 6291456
+		rawH2Tr.PseudoHeaderOrder = []string{":method", ":authority", ":scheme", ":path"}
+	}
+	h2Tr := &fhttp2Adapter{tr: rawH2Tr}
 
 	h1Tr := &http.Transport{
 		MaxIdleConns:        16,
