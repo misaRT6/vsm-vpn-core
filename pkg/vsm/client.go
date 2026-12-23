@@ -26,6 +26,7 @@ type ClientConfig struct {
 	SocksListen     string            `json:"socksListen"`
 	HTTPListen      string            `json:"httpListen"`
 	Transport       string            `json:"transport,omitempty"` // "xhttp" (default/auto) | "ws"
+	XHTTPMode       string            `json:"xhttpMode,omitempty"` // "stream-one" (default) | "packet-up"
 	PoolSize        int               `json:"poolSize"`
 	ServerPubHex    string            `json:"serverPubHex"`
 	UserPSKHex      string            `json:"userPskHex"`
@@ -54,16 +55,16 @@ type Client struct {
 	userID    [8]byte
 	browser   *camouflage.BrowserEngine
 
-	mu         sync.RWMutex
-	slots      []*poolSlot
-	curVisit   *camouflage.SessionContext
-	vpnBytes   atomic.Int64
+	mu            sync.RWMutex
+	slots         []*poolSlot
+	curVisit      *camouflage.SessionContext
+	vpnBytes      atomic.Int64
 	rrCounter     atomic.Uint64
 	scalingUp     atomic.Bool
 	xhttpDisabled atomic.Bool
 	runCtx        context.Context
-	cancel     context.CancelFunc
-	closed     atomic.Bool
+	cancel        context.CancelFunc
+	closed        atomic.Bool
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -266,6 +267,10 @@ func (c *Client) dialOneTunnel(ctx context.Context, visit *camouflage.SessionCon
 	tr := strings.ToLower(strings.TrimSpace(c.cfg.Transport))
 	if tr == "ws" || tr == "websocket" {
 		return c.dialOneWSTunnel(ctx, visit)
+	}
+	// packet-up режим: раздельные CDN-совместимые POST/GET (включается конфигом xhttpMode).
+	if strings.EqualFold(strings.TrimSpace(c.cfg.XHTTPMode), "packet-up") {
+		return c.dialPacketUpTunnel(ctx, visit)
 	}
 	// В авто-режиме ("" / "auto"), если уже известно что сервер без HTTP/2 или XHTTP отклонён,
 	// сразу идём в WSS без лишнего TCP-подключения.

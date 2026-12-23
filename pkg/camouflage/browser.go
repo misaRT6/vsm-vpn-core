@@ -1149,6 +1149,131 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 	return resp, nil
 }
 
+// PacketPOST отправляет один uplink-пакет POST /{channel}/{sid}/{seq}.ts?a={ack}
+// с телом wire (уже зашифрованным). Серию независимых POST буферизирующие CDN
+// обрабатывают как обычную загрузку видео-сегментов.
+func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, sidHex string, seq uint64, ack uint64, wire []byte) error {
+	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+		return errFallbackH1
+	}
+	if sess == nil {
+		sess = &SessionContext{Channel: "general"}
+	}
+	slug := sess.Channel
+	if slug == "" {
+		slug = "general"
+	}
+	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s/%d.ts?a=%d",
+		e.parsedBase.String(), url.PathEscape(slug), sidHex, seq, ack)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(wire))
+	if err != nil {
+		return err
+	}
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wire)), nil }
+	req.ContentLength = int64(len(wire))
+	req.Header.Set("User-Agent", e.cfg.UserAgent)
+	req.Header.Set("Origin", e.parsedBase.String())
+	req.Header.Set("Referer", e.refererFor(sess))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+	req.Header.Set("Cache-Control", "no-cache")
+	if e.isChromiumFP() {
+		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+		req.Header.Set("Sec-CH-UA-Mobile", "?0")
+		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+	}
+	for k, v := range e.cfg.Profile.CustomHeaders {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+
+	resp, err := e.xhttpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errFallbackH1) {
+			e.h2Unsupported.Store(true)
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("packet POST rejected (status=%d proto=%s)", resp.StatusCode, resp.Proto)
+	}
+	return nil
+}
+
+// PacketGET открывает длинный downlink-GET /{channel}/{sid}.ts?o={offset}&k={token}
+// (Content-Type видео-сегмента). Ответ читается стримингово: сервер сам закрывает
+// GET через 75–90 c, а клиент всегда может переоткрыть его с offset (Zero-Drop).
+func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sidHex string, offset uint64, token string) (*http.Response, error) {
+	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+		return nil, errFallbackH1
+	}
+	if sess == nil {
+		sess = &SessionContext{Channel: "general"}
+	}
+	slug := sess.Channel
+	if slug == "" {
+		slug = "general"
+	}
+	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s.ts?o=%d&k=%s&r=%d",
+		e.parsedBase.String(), url.PathEscape(slug), sidHex, offset, url.QueryEscape(token), randRange(100000, 999999))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", e.cfg.UserAgent)
+	req.Header.Set("Origin", e.parsedBase.String())
+	req.Header.Set("Referer", e.refererFor(sess))
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+	req.Header.Set("Cache-Control", "no-cache")
+	if e.isChromiumFP() {
+		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+		req.Header.Set("Sec-CH-UA-Mobile", "?0")
+		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+	}
+	for k, v := range e.cfg.Profile.CustomHeaders {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+
+	// Строго h2-клиент без общего Timeout: GET живёт 75–90 c.
+	resp, err := e.xhttpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errFallbackH1) {
+			e.h2Unsupported.Store(true)
+		}
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("packet GET rejected (status=%d proto=%s)", resp.StatusCode, resp.Proto)
+	}
+	return resp, nil
+}
+
+// refererFor возвращает безопасный Referer для запросов туннеля.
+func (e *BrowserEngine) refererFor(sess *SessionContext) string {
+	if sess != nil && sess.Referer != "" {
+		return sess.Referer
+	}
+	return e.parsedBase.String() + "/"
+}
+
 // RunEcoCache фоново догружает превью и .ts сегменты в рамках заданного % бюджета от VPN-трафика.
 func (e *BrowserEngine) RunEcoCache(ctx context.Context, getSess func() *SessionContext, vpnBytes *atomic.Int64) {
 	if !e.cfg.EcoCache.Enabled {

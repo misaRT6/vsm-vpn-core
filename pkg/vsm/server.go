@@ -374,14 +374,18 @@ type EdgeServer struct {
 	wsUpgrader      websocket.Upgrader
 	startedAt       int64
 
-	activeSessions  atomic.Int64
-	activeStreams   atomic.Int64
-	totalUpBytes    atomic.Int64
-	totalDnBytes    atomic.Int64
-	handshakesOK    atomic.Int64
-	handshakesFail  atomic.Int64
-	probesBlocked   atomic.Int64
-	decoyHits       atomic.Int64
+	// packet-up (xhttpMode "packet-up"): реестр сессий по случайному sid.
+	packetSessions *packetSessionRegistry
+	packetRegOnce  sync.Once
+
+	activeSessions atomic.Int64
+	activeStreams  atomic.Int64
+	totalUpBytes   atomic.Int64
+	totalDnBytes   atomic.Int64
+	handshakesOK   atomic.Int64
+	handshakesFail atomic.Int64
+	probesBlocked  atomic.Int64
+	decoyHits      atomic.Int64
 
 	userStatsMu sync.RWMutex
 	userStats   map[string]*userCounters
@@ -391,12 +395,12 @@ type EdgeServer struct {
 	sessSeq     atomic.Uint64
 	blockedNets []*net.IPNet
 
-	histMu      sync.RWMutex
-	history     []ThroughputPoint
-	lastUpSnap  int64
-	lastDnSnap  int64
-	curUpBps    atomic.Int64
-	curDnBps    atomic.Int64
+	histMu     sync.RWMutex
+	history    []ThroughputPoint
+	lastUpSnap int64
+	lastDnSnap int64
+	curUpBps   atomic.Int64
+	curDnBps   atomic.Int64
 
 	logMu       sync.RWMutex
 	logs        []LogEntry
@@ -486,22 +490,22 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 	}
 
 	s := &EdgeServer{
-		cfg:            cfg,
-		relayURL:       relayURL,
+		cfg:             cfg,
+		relayURL:        relayURL,
 		reverseProxy:    buildDecoyReverseProxy(relayURL),
 		wsPathPrefix:    normalizeWSPrefix(cfg.WSPathPrefix),
 		xhttpPathPrefix: normalizeXHTTPPrefix(cfg.XHTTPPathPrefix),
 		serverPriv:      serverPriv,
-		userReg:        userReg,
-		nonceCache:     proto.NewNonceCache(),
-		limiter:        newIPRateLimiter(),
-		startedAt:    time.Now().Unix(),
-		userStats:    make(map[string]*userCounters),
-		liveSess:     make(map[string]*liveSession),
-		blockedNets:  parseBlockedCIDRs(cfg.BlockedCIDRs),
-		history:      make([]ThroughputPoint, 0, 60),
-		logs:           make([]LogEntry, 0, 256),
-		stopSampler:    make(chan struct{}),
+		userReg:         userReg,
+		nonceCache:      proto.NewNonceCache(),
+		limiter:         newIPRateLimiter(),
+		startedAt:       time.Now().Unix(),
+		userStats:       make(map[string]*userCounters),
+		liveSess:        make(map[string]*liveSession),
+		blockedNets:     parseBlockedCIDRs(cfg.BlockedCIDRs),
+		history:         make([]ThroughputPoint, 0, 60),
+		logs:            make([]LogEntry, 0, 256),
+		stopSampler:     make(chan struct{}),
 	}
 	// Инициализируем уже накопленный трафик пользователей из конфига
 	for _, u := range cfg.Users {
@@ -531,6 +535,7 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 	}
 
 	go s.runThroughputSampler()
+	go s.runPacketSessionReaper()
 	s.AddLog("INFO", "SYS", "", "", fmt.Sprintf("VSM EdgeServer initialized (decoy=%s, ws=%s)", cfg.RelayUpstream, s.wsPathPrefix))
 	return s, nil
 }
@@ -569,6 +574,16 @@ func (s *EdgeServer) Close() {
 	case <-s.stopSampler:
 	default:
 		close(s.stopSampler)
+	}
+	s.packetRegOnce.Do(func() { s.packetSessions = newPacketSessionRegistry() })
+	s.packetSessions.mu.RLock()
+	var all []*packetSession
+	for _, ps := range s.packetSessions.bySID {
+		all = append(all, ps)
+	}
+	s.packetSessions.mu.RUnlock()
+	for _, ps := range all {
+		ps.close()
 	}
 }
 
@@ -1128,8 +1143,21 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Приоритетный транспорт VSM: XHTTP over HTTP/2 (работает и напрямую по h2, и за Nginx reverse proxy)
 	if r.Method == http.MethodPost && s.matchXHTTPPath(r.URL.Path) {
+		// packet-up режим: {prefix}{channel}/{sid}/{seq}.ts — 4 сегмента пути вместо 2 (stream-one).
+		if channel, sidHex, seq, ok := proto.ParsePacketPostPath(r.URL.Path, s.xhttpPathPrefix); ok {
+			s.handlePacketUpPOST(w, r, rp, sidHex, seq, channel)
+			return
+		}
 		s.handleXHTTP(w, r, rp, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts, rateLimit, tuning)
 		return
+	}
+
+	// packet-up downlink: длинный GET {prefix}{channel}/{sid}.ts?o={offset}&k={token}
+	if r.Method == http.MethodGet && s.matchXHTTPPath(r.URL.Path) {
+		if channel, sidHex, ok := proto.ParsePacketGetPath(r.URL.Path, s.xhttpPathPrefix); ok {
+			s.handlePacketUpGET(w, r, rp, sidHex, channel)
+			return
+		}
 	}
 
 	if !s.matchWSPath(r.URL.Path) || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
