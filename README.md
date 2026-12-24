@@ -82,7 +82,10 @@ go build -o bin\vsm-client.exe .\cmd\vsm-client
   -domain https://your-domain.com \
   -decoy https://example.org \
   -panel-addr 127.0.0.1:2053 \
-  -panel-pass StrongPass123
+  -panel-pass StrongPass123 \
+  -xhttp-mode packet-up \
+  -fallback-cdns "https://cdn1.example.ru,https://cdn2.example.com" \
+  -packet-downlink-max-sec 55
 
 # 2) Запуск Edge-сервера + встроенной веб-панели:
 ./bin/vsm-edge -config ./configs/server.json
@@ -130,6 +133,27 @@ docker run -d --name vsm-edge --restart unless-stopped \
 - `"xhttp"` — строго **XHTTP over HTTP/2**;
 - `"ws"` — классический **WSS**.
 
+Параметр `"xhttpMode"`:
+- `"stream-one"` — один двунаправленный HTTP/2-поток (быстро на прямом соединении);
+- `"packet-up"` — серия независимых POST (uplink) + длинный ротируемый GET (downlink) с Zero-Drop resumption. Предназначен для **буферизирующих CDN: Яндекс CDN / Gcore, TurboFlair, CDNvideo, cdnnow!, Cloudflare**.
+
+### Multi-CDN failover
+
+В `client.json` (и в генераторе профиля панели) можно задать резервные CDN-домены:
+
+```json
+"camouflage": {
+  "baseUrl": "https://your-domain.com",
+  "fallbackBaseUrls": ["https://cdn1.example.ru", "https://cdn2.example.com"],
+  "packetDownlinkMaxSec": 55
+}
+```
+
+- При падении/502/504/блокировке текущего CDN клиент автоматически уходит на следующий живой — и на старте, и в рантайме.
+- **Анти-DPI:** перед подъёмом туннеля на новом CDN клиент всегда выполняет натуральный заход на сайт (EmulateVisit: главная, статика, `watch.html`, Cookie и serverTime с человеческими паузами) — голых POST/GET на новый домен не бывает.
+- При переключении сбрасываются кэш IP и пометка «нет HTTP/2» от старого CDN.
+- Ротация downlink-GET (`packetDownlinkMaxSec`, 45–90 с; по умолчанию 45–55) — укладывается в 60s origin timeout Яндекс CDN / CDNvideo / cdnnow!; под Cloudflare ставьте 90.
+
 ---
 
 ## Встроенная веб-панель (`VSM Control`)
@@ -137,6 +161,7 @@ docker run -d --name vsm-edge --restart unless-stopped \
 Встроена прямо в `vsm-edge` (без внешней БД, хэширование паролей `scrypt`, защита от брутфорса, подписанные HttpOnly-cookie):
 
 - **Пользователи:** создание по одному и пачкой, лимиты трафика (ГБ), срок действия, лимит одновременных сессий, QR-коды, ссылки `vsm://`, подписки `/sub/<token>` и экспорт `client.json`.
+- **Транспорт и Multi-CDN:** выбор режима (XHTTP stream-one / XHTTP packet-up / WSS), резервные CDN-домены и пресет «Оптимально под CDN (РФ)» — всё автоматически попадает в `vsm://`-ссылки и `client.json`.
 - **Онлайн-сессии:** список активных подключений с живым трафиком и кнопкой **Kick**.
 - **Маскировка сайта:** выбор любого сайта-приманки, сканер его реальных страниц и ассетов, выбор режима (`streaming` / `auto` / `custom`) и **Hot-Reload** без перезапуска сервера.
 - **Тюнинг и безопасность:** выбор uTLS-отпечатка браузера, SNI-фрагментация, EcoCache, Rate Limit, ACL по доменам/CIDR/портам, генератор TLS-сертификатов и живые логи.

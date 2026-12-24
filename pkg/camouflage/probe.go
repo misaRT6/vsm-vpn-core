@@ -14,22 +14,22 @@ import (
 )
 
 var (
-	reTitle  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	reHref   = regexp.MustCompile(`(?i)\bhref\s*=\s*["']([^"'#]+)["']`)
-	reSrc    = regexp.MustCompile(`(?i)\bsrc\s*=\s*["']([^"'#]+)["']`)
+	reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reHref  = regexp.MustCompile(`(?i)\bhref\s*=\s*["']([^"'#]+)["']`)
+	reSrc   = regexp.MustCompile(`(?i)\bsrc\s*=\s*["']([^"'#]+)["']`)
 )
 
 // SiteProbeResult содержит результаты автоматического анализа сайта-приманки для Camouflage Studio.
 type SiteProbeResult struct {
-	TargetURL     string   `json:"targetUrl"`
-	StatusCode    int      `json:"statusCode"`
-	LatencyMs     int64    `json:"latencyMs"`
-	Title         string   `json:"title"`
-	ServerHeader  string   `json:"serverHeader"`
-	ContentType   string   `json:"contentType"`
-	Pages         []string `json:"pages"`
-	Assets        []string `json:"assets"`
-	SuggestedWS   string   `json:"suggestedWs"`
+	TargetURL    string   `json:"targetUrl"`
+	StatusCode   int      `json:"statusCode"`
+	LatencyMs    int64    `json:"latencyMs"`
+	Title        string   `json:"title"`
+	ServerHeader string   `json:"serverHeader"`
+	ContentType  string   `json:"contentType"`
+	Pages        []string `json:"pages"`
+	Assets       []string `json:"assets"`
+	SuggestedWS  string   `json:"suggestedWs"`
 }
 
 // ExtractSiteLinks парсит HTML и возвращает уникальные same-origin страницы и статические ассеты.
@@ -103,10 +103,10 @@ func ExtractSiteLinks(htmlBody string, base *url.URL) (pages []string, assets []
 }
 
 var (
-	_, probeCGNAT, _  = net.ParseCIDR("100.64.0.0/10")
+	_, probeCGNAT, _   = net.ParseCIDR("100.64.0.0/10")
 	_, probeThisNet, _ = net.ParseCIDR("0.0.0.0/8")
-	_, probeIETF, _   = net.ParseCIDR("192.0.0.0/24")
-	_, probeBench, _  = net.ParseCIDR("198.18.0.0/15")
+	_, probeIETF, _    = net.ParseCIDR("192.0.0.0/24")
+	_, probeBench, _   = net.ParseCIDR("198.18.0.0/15")
 )
 
 func isProbePrivateIP(ip net.IP) bool {

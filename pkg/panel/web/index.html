@@ -37,85 +37,34 @@
 
   <!-- APP SHELL -->
   <div id="app-shell" class="app-shell hidden">
-    <aside class="sidebar">
-      <div class="sidebar-top">
-        <div class="brand-logo sm">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L3 7v6c0 5.5 3.8 10.6 9 12 5.2-1.4 9-6.5 9-12V7l-9-5z"/><path d="M9 12l2 2 4-4"/></svg>
-        </div>
-        <div>
-          <div class="brand-name">VSM Control</div>
-          <div class="brand-ver">v2.1 • Anti-DPI Edge</div>
-        </div>
-      </div>
-
-      <nav class="nav">
-        <div class="nav-group">Главное</div>
-        <button class="nav-item active" data-tab="overview">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
-          <span>Обзор и статус</span>
-        </button>
-        <button class="nav-item" data-tab="clients">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>
-          <span>Клиенты и ключи</span>
-          <span class="nav-pill" id="nav-users-count">0</span>
-        </button>
-        <button class="nav-item" data-tab="sessions">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-          <span>Кто онлайн</span>
-          <span class="nav-pill ok" id="nav-sess-count">0</span>
-        </button>
-
-        <div class="nav-group">Маскировка и обход DPI</div>
-        <button class="nav-item" data-tab="camouflage">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
-          <span>Маскировка сайта</span>
-        </button>
-        <button class="nav-item" data-tab="transport">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          <span>Защита от DPI / ТСПУ</span>
-        </button>
-
-        <div class="nav-group">Система и безопасность</div>
-        <button class="nav-item" data-tab="routing">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>Блокировки и сеть</span>
-        </button>
-        <button class="nav-item" data-tab="logs">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>Журнал событий</span>
-        </button>
-        <button class="nav-item" data-tab="system">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
-          <span>TLS, Пароль и Бэкап</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-foot">
-        <div class="live-indicator">
-          <span class="pulse-dot"></span>
-          <div>
-            <div class="live-title">Сервер работает</div>
-            <div class="live-sub mono" id="side-uptime">0м 0с</div>
-          </div>
-        </div>
-        <button id="btn-logout" class="btn-icon" title="Выйти из панели">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-        </button>
-      </div>
-    </aside>
+    
 
     <main class="main">
-      <header class="topbar">
-        <div class="topbar-left">
-          <h2 id="page-title">Обзор и статус</h2>
-          <div class="topbar-crumb mono" id="topbar-meta">Подключение к ядру...</div>
+      <header class="cmdline">
+        <div class="cmd-left mono">
+          <span class="hud-logo" aria-hidden="true">┌ VSM</span>
+          <span class="cmd-title" id="page-title">Обзор и статус</span>
+          <span class="cmd-sub mono dim" id="topbar-meta">подключение к ядру...</span>
         </div>
-        <div class="topbar-right">
-          <div class="stat-pill" title="Скорость отдачи"><span class="dot-up"></span><span class="mono" id="top-up">0 B/s</span></div>
-          <div class="stat-pill" title="Скорость скачивания"><span class="dot-dn"></span><span class="mono" id="top-dn">0 B/s</span></div>
-          <button class="btn btn-primary btn-sm" onclick="switchTab('clients'); openUserDrawer()">+ Новый клиент</button>
+        <div class="cmd-right mono">
+          <span class="stat-pill" title="Скорость отдачи"><span class="dot-up"></span><span id="top-up">0 B/s</span></span>
+          <span class="stat-pill" title="Скорость скачивания"><span class="dot-dn"></span><span id="top-dn">0 B/s</span></span>
+          <span class="stat-pill live" title="Uptime"><span class="pulse-dot"></span><span id="side-uptime">0м 0с</span></span>
+          <span class="mono dim" id="clock" aria-label="время">--:--:--</span>
+          <button id="btn-logout" class="icon-btn" title="Выйти из панели">выход</button>
         </div>
       </header>
+      <nav class="wins" id="wins" aria-label="экраны">
+        <button class="nav-item active" data-tab="overview"><i class="mono">[0:]</i><span>обзор</span></button>
+        <button class="nav-item" data-tab="clients"><i class="mono">[1:]</i><span>клиенты</span><span class="nav-pill" id="nav-users-count">0</span></button>
+        <button class="nav-item" data-tab="sessions"><i class="mono">[2:]</i><span>онлайн</span><span class="nav-pill ok" id="nav-sess-count">0</span></button>
+        <button class="nav-item" data-tab="camouflage"><i class="mono">[3:]</i><span>маскировка</span></button>
+        <button class="nav-item" data-tab="transport"><i class="mono">[4:]</i><span>анти-DPI</span></button>
+        <button class="nav-item" data-tab="routing"><i class="mono">[5:]</i><span>блокировки</span></button>
+        <button class="nav-item" data-tab="logs"><i class="mono">[6:]</i><span>журнал</span></button>
+        <button class="nav-item" data-tab="system"><i class="mono">[7:]</i><span>tls/бэкап</span></button>
+        <button class="win-new mono" data-act="new-client">[+ клиент]</button>
+      </nav>
 
       <div class="viewport">
         <!-- ==================== TAB 1: OVERVIEW ==================== -->
@@ -127,24 +76,24 @@
                 <strong>Быстрая настройка сервера за 3 шага</strong>
                 <span class="sub">Всё применяется мгновенно (Hot-Reload) без перезапуска</span>
               </div>
-              <button class="btn btn-secondary btn-sm" onclick="quickSetupStreaming()">Быстрый пресет: Стриминг / HLS</button>
+              <button class="btn btn-secondary btn-sm" data-act="quick-streaming">Быстрый пресет: Стриминг / HLS</button>
             </div>
             <div class="setup-steps">
-              <div class="step-card" onclick="switchTab('camouflage')">
+              <div class="step-card" data-act="tab" data-val="camouflage">
                 <div class="step-num" id="st-1">1</div>
                 <div>
                   <div class="step-title">Выбери сайт-приманку</div>
                   <div class="step-desc" id="st-1-desc">Выбери любой сайт-приманку + страницы визита</div>
                 </div>
               </div>
-              <div class="step-card" onclick="switchTab('clients'); openUserDrawer()">
+              <div class="step-card" data-act="new-client">
                 <div class="step-num" id="st-2">2</div>
                 <div>
                   <div class="step-title">Создай VPN-клиента</div>
                   <div class="step-desc" id="st-2-desc">Задай имя, лимит трафика и срок действия</div>
                 </div>
               </div>
-              <div class="step-card" onclick="switchTab('clients')">
+              <div class="step-card" data-act="tab" data-val="clients">
                 <div class="step-num" id="st-3">3</div>
                 <div>
                   <div class="step-title">Подключи телефон или ПК</div>
@@ -218,7 +167,7 @@
           <div class="panel">
             <div class="panel-head">
               <h3>Последние события</h3>
-              <button class="btn btn-ghost btn-sm" onclick="switchTab('logs')">Открыть журнал →</button>
+              <button class="btn btn-ghost btn-sm" data-act="tab" data-val="logs">Открыть журнал →</button>
             </div>
             <div class="table-wrap">
               <table class="tbl">
@@ -236,7 +185,7 @@
               <span class="sub">Показывает всех, кто прямо сейчас подключён через VSM. Любую сессию можно мгновенно отключить.</span>
             </div>
             <div class="bar-right">
-              <button class="btn btn-secondary btn-sm" onclick="loadSessions()">Обновить</button>
+              <button class="btn btn-secondary btn-sm" data-act="load-sessions">Обновить</button>
             </div>
           </div>
           <div class="panel">
@@ -264,10 +213,10 @@
               </div>
             </div>
             <div class="bar-right">
-              <button class="btn btn-ghost btn-sm" onclick="exportAllURIs()">Копировать все vsm://</button>
-              <button class="btn btn-ghost btn-sm" onclick="resetAllTraffic()">Сбросить трафик всем</button>
-              <button class="btn btn-secondary btn-sm" onclick="openBulkModal()">Создать пачкой</button>
-              <button class="btn btn-primary btn-sm" onclick="openUserDrawer()">+ Добавить клиента</button>
+              <button class="btn btn-ghost btn-sm" data-act="export-uris">Копировать все vsm://</button>
+              <button class="btn btn-ghost btn-sm" data-act="reset-traffic-all">Сбросить трафик всем</button>
+              <button class="btn btn-secondary btn-sm" data-act="open-bulk">Создать пачкой</button>
+              <button class="btn btn-primary btn-sm" data-act="open-user-drawer">+ Добавить клиента</button>
             </div>
           </div>
 
@@ -301,16 +250,16 @@
                 <h3>1. Под какой сайт маскируемся?</h3>
                 <p class="sub">Обычный браузер и DPI-сканеры, зайдя на твой VPN-домен, увидят настоящий сайт-приманку</p>
               </div>
-              <button class="btn btn-primary" onclick="saveCamouflage()">Сохранить и применить</button>
+              <button class="btn btn-primary" data-act="save-camouflage">Сохранить и применить</button>
             </div>
 
             <div class="preset-row">
               <span class="sub">Готовые шаблоны:</span>
-              <button class="chip-btn accent" onclick="applyPreset('streaming')">Стриминг / HLS (Рекомендуется)</button>
-              <button class="chip-btn" onclick="applyPreset('auto')">Любой сайт (Авто-обход)</button>
-              <button class="chip-btn" onclick="applyPreset('custom_docs')">Документация / Wiki</button>
-              <button class="chip-btn" onclick="applyPreset('custom_news')">Новости / Блог</button>
-              <button class="chip-btn" onclick="applyPreset('custom_saas')">Веб-сервис / SaaS</button>
+              <button class="chip-btn accent" data-act="apply-preset" data-val="streaming">Стриминг / HLS (Рекомендуется)</button>
+              <button class="chip-btn" data-act="apply-preset" data-val="auto">Любой сайт (Авто-обход)</button>
+              <button class="chip-btn" data-act="apply-preset" data-val="custom_docs">Документация / Wiki</button>
+              <button class="chip-btn" data-act="apply-preset" data-val="custom_news">Новости / Блог</button>
+              <button class="chip-btn" data-act="apply-preset" data-val="custom_saas">Веб-сервис / SaaS</button>
             </div>
 
             <div class="grid-2">
@@ -318,7 +267,7 @@
                 <label>Адрес сайта-приманки (куда проксировать обычных посетителей)</label>
                 <div class="input-row">
                   <input id="camo-upstream" class="input mono" type="url" placeholder="http://127.0.0.1:3000 или https://example.org">
-                  <button class="btn btn-secondary" id="btn-probe" onclick="probeDecoySite()">Сканировать страницы</button>
+                  <button class="btn btn-secondary" id="btn-probe" data-act="probe-decoy">Сканировать страницы</button>
                 </div>
                 <span class="hint">Нажми «Сканировать страницы», чтобы увидеть реальные ссылки сайта и выбрать нужные кликом.</span>
               </div>
@@ -354,15 +303,15 @@
             </div>
             <input type="hidden" id="camo-mode" value="streaming">
             <div class="mode-cards" id="camo-mode-cards">
-              <button type="button" class="mode-card" data-mode="streaming" onclick="selectCamoMode('streaming')">
+              <button type="button" class="mode-card" data-mode="streaming" data-act="select-camo-mode" data-val="streaming">
                 <div class="mode-top"><strong>Стриминг / HLS</strong><span class="tag ok">HLS + Чат</span></div>
                 <p>Открывает главную, каталог стримов, выбирает живой канал, подгружает m3u8/превью и подключается в <code>/live/chat/</code>.</p>
               </button>
-              <button type="button" class="mode-card" data-mode="auto" onclick="selectCamoMode('auto')">
+              <button type="button" class="mode-card" data-mode="auto" data-act="select-camo-mode" data-val="auto">
                 <div class="mode-top"><strong>Авто-обход любого сайта</strong><span class="tag info">Умный</span></div>
                 <p>Сам открывает главную любого сайта, находит в HTML реальные ссылки и CSS/JS, кликает по ним как живой человек.</p>
               </button>
-              <button type="button" class="mode-card" data-mode="custom" onclick="selectCamoMode('custom')">
+              <button type="button" class="mode-card" data-mode="custom" data-act="select-camo-mode" data-val="custom">
                 <div class="mode-top"><strong>Свой список страниц</strong><span class="tag warn">Ручной</span></div>
                 <p>Вы сами задаёте точный список страниц ниже, их веса вероятности и человеческие паузы перед подключением.</p>
               </button>
@@ -386,7 +335,7 @@
                 <h3>3. Страницы, на которые заходит VPN-пользователь</h3>
                 <p class="sub">Используются в режимах «Свой список» и как стартовые точки для «Авто-обхода»</p>
               </div>
-              <button class="btn btn-secondary btn-sm" onclick="addPageRow()">+ Добавить страницу</button>
+              <button class="btn btn-secondary btn-sm" data-act="add-page-row">+ Добавить страницу</button>
             </div>
             <div class="table-wrap">
               <table class="tbl">
@@ -430,8 +379,40 @@
               <span class="sub">Управляет тем, как трафик выглядит для ТСПУ и DPI. Все настройки автоматически попадают в <code>client.json</code>.</span>
             </div>
             <div class="bar-right">
-              <button class="btn btn-secondary btn-sm" onclick="applyOptimalDPI()">Оптимально для ТСПУ / РФ</button>
-              <button class="btn btn-primary" onclick="saveTransport()">Сохранить (Hot-Reload)</button>
+              <button class="btn btn-secondary btn-sm" data-act="cdn-rf-preset" title="Готовый профиль под буферизирующие CDN РФ: packet-up + ротация GET 45–55 c">Оптимально под CDN (РФ)</button>
+              <button class="btn btn-secondary btn-sm" data-act="dpi-optimal">Оптимально для ТСПУ / РФ</button>
+              <button class="btn btn-primary" data-act="save-transport">Сохранить (Hot-Reload)</button>
+            </div>
+          </div>
+
+          <div class="panel cdn-card" id="cdn-panel">
+            <div class="panel-head">
+              <div>
+                <h3>Транспорт и Multi-CDN</h3>
+                <p class="sub">Режим туннеля и резервные CDN-домены. При падении основного CDN клиент сам уходит на резервный — каждый раз с натуральным «заходом» на сайт перед подъёмом туннеля.</p>
+              </div>
+              <span class="tag ok" id="cdn-mode-badge">packet-up</span>
+            </div>
+            <div class="field">
+              <label>Режим транспорта</label>
+              <div class="seg seg-wide" id="cd-transport-seg">
+                <button type="button" class="seg-btn" data-val="stream-one">XHTTP · stream-one</button>
+                <button type="button" class="seg-btn active" data-val="packet-up">XHTTP · packet-up</button>
+                <button type="button" class="seg-btn" data-val="wss">WSS</button>
+              </div>
+              <span class="hint" id="cd-transport-hint">packet-up — серия независимых POST + длинный GET: проходит через буферизирующие CDN (Яндекс CDN, CDNvideo, TurboFlair, cdnnow!, Cloudflare).</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Резервные CDN-домены (Multi-CDN, через запятую)</label>
+                <textarea id="cd-fallback" class="input mono" rows="3" placeholder="https://cdn1.example.ru, https://cdn2.example.com"></textarea>
+                <span class="hint">Основной домен берётся из адреса панели. Порядок = приоритет переключения.</span>
+              </div>
+              <div class="field">
+                <label>Ротация downlink-GET, макс (сек)</label>
+                <input id="cd-pd-max" class="input mono" type="number" min="45" max="90" value="55">
+                <span class="hint">Фактический срок GET случаен в 45–55 c (под 60s origin timeout Яндекс CDN / CDNvideo / cdnnow!). До 90 c под Cloudflare.</span>
+              </div>
             </div>
           </div>
 
@@ -555,6 +536,10 @@
                   <label>Таймаут UDP-сессии (сек)</label>
                   <input id="tr-udp-timeout" class="input mono" type="number" min="15" max="600" value="90">
                 </div>
+                <div class="field">
+                  <label>Жизнь downlink-GET, макс (сек)</label>
+                  <input id="tr-pd-max" class="input mono" type="number" min="45" max="90" value="55">
+                </div>
               </div>
             </div>
           </details>
@@ -564,7 +549,7 @@
         <section id="tab-routing" class="tab-panel">
           <div class="bar">
             <div class="bar-left"><span class="sub">Домен сервера для генерации ссылок, защита от пробинга и блокировка нежелательных сайтов/портов</span></div>
-            <div class="bar-right"><button class="btn btn-primary" onclick="saveSettings()">Сохранить (Hot-Reload)</button></div>
+            <div class="bar-right"><button class="btn btn-primary" data-act="save-settings">Сохранить (Hot-Reload)</button></div>
           </div>
 
           <div class="grid-2">
@@ -588,7 +573,7 @@
                 <label>Публичный ключ сервера (X25519)</label>
                 <div class="input-row">
                   <input id="set-server-pub" class="input mono" type="text" readonly>
-                  <button class="btn btn-secondary btn-sm" onclick="copyText(document.getElementById('set-server-pub').value)">Копировать</button>
+                  <button class="btn btn-secondary btn-sm" data-act="copy-input" data-val="set-server-pub">Копировать</button>
                 </div>
               </div>
               <div class="toggle-box">
@@ -604,10 +589,10 @@
               <div class="panel-head"><h3>Блокировка портов и IP (Outbound ACL)</h3></div>
               <div class="preset-row">
                 <span class="sub">Часто блокируют на VPS:</span>
-                <button class="chip-btn" onclick="addBlockedPort(25)">Спам SMTP (25)</button>
-                <button class="chip-btn" onclick="addBlockedPort(465)">SMTPS (465)</button>
-                <button class="chip-btn" onclick="addBlockedPort(445)">SMB (445)</button>
-                <button class="chip-btn" onclick="addBlockedPort(6881)">Торренты (6881)</button>
+                <button class="chip-btn" data-act="add-blocked-port" data-val="25">Спам SMTP (25)</button>
+                <button class="chip-btn" data-act="add-blocked-port" data-val="465">SMTPS (465)</button>
+                <button class="chip-btn" data-act="add-blocked-port" data-val="445">SMB (445)</button>
+                <button class="chip-btn" data-act="add-blocked-port" data-val="6881">Торренты (6881)</button>
               </div>
               <div class="field">
                 <label>Заблокированные порты (через запятую)</label>
@@ -643,8 +628,8 @@
               <input id="log-search" class="input sm" type="search" placeholder="Фильтр по IP, имени, тексту..." oninput="renderLogs()">
             </div>
             <div class="bar-right">
-              <button id="btn-log-pause" class="btn btn-ghost btn-sm" onclick="toggleLogPause()">Пауза</button>
-              <button class="btn btn-secondary btn-sm" onclick="loadLogs()">Обновить</button>
+              <button id="btn-log-pause" class="btn btn-ghost btn-sm" data-act="toggle-log-pause">Пауза</button>
+              <button class="btn btn-secondary btn-sm" data-act="load-logs">Обновить</button>
             </div>
           </div>
           <div class="panel">
@@ -680,7 +665,7 @@
                 <label>Быстро сгенерировать ECDSA сертификат для домена/IP</label>
                 <div class="input-row">
                   <input id="tls-gen-domains" class="input mono" type="text" placeholder="vpn.example.com, 127.0.0.1">
-                  <button class="btn btn-secondary" onclick="generateTLSCert()">Создать сертификат</button>
+                  <button class="btn btn-secondary" data-act="gen-tls">Создать сертификат</button>
                 </div>
               </div>
             </div>
@@ -734,11 +719,11 @@
 
   <!-- DRAWER: ADD / EDIT CLIENT -->
   <div id="user-drawer" class="drawer hidden">
-    <div class="drawer-bg" onclick="closeDrawer('user-drawer')"></div>
+    <div class="drawer-bg" data-act="close-drawer" data-val="user-drawer"></div>
     <div class="drawer-panel">
       <div class="drawer-head">
         <h3 id="user-drawer-title">Новый клиент</h3>
-        <button class="btn-icon" onclick="closeDrawer('user-drawer')">✕</button>
+        <button class="btn-icon" data-act="close-drawer" data-val="user-drawer">✕</button>
       </div>
       <form id="user-form" class="drawer-body">
         <input type="hidden" id="u-orig-name">
@@ -750,7 +735,7 @@
           <label>Секретный ключ PSK (оставь пустым — создастся сам)</label>
           <div class="input-row">
             <input id="u-psk" class="input mono" type="text" placeholder="Автогенерация">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="genRandomPSK()">Сгенерировать</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-act="gen-psk">Сгенерировать</button>
           </div>
         </div>
         <div class="grid-2">
@@ -767,11 +752,11 @@
           <label>Срок действия</label>
           <input id="u-expire" class="input" type="date">
           <div class="preset-row" style="margin-top:6px">
-            <button type="button" class="chip-btn" onclick="setExpireDays(7)">+7 дней</button>
-            <button type="button" class="chip-btn" onclick="setExpireDays(30)">+30 дней</button>
-            <button type="button" class="chip-btn" onclick="setExpireDays(90)">+90 дней</button>
-            <button type="button" class="chip-btn" onclick="setExpireDays(365)">+1 год</button>
-            <button type="button" class="chip-btn" onclick="setExpireDays(0)">Бессрочно</button>
+            <button type="button" class="chip-btn" data-act="set-expire-days" data-val="7">+7 дней</button>
+            <button type="button" class="chip-btn" data-act="set-expire-days" data-val="30">+30 дней</button>
+            <button type="button" class="chip-btn" data-act="set-expire-days" data-val="90">+90 дней</button>
+            <button type="button" class="chip-btn" data-act="set-expire-days" data-val="365">+1 год</button>
+            <button type="button" class="chip-btn" data-act="set-expire-days" data-val="0">Бессрочно</button>
           </div>
         </div>
         <div class="field">
@@ -783,7 +768,7 @@
           <label class="switch"><input id="u-enabled" type="checkbox" checked><span class="slider"></span></label>
         </div>
         <div class="drawer-foot">
-          <button type="button" class="btn btn-ghost" onclick="closeDrawer('user-drawer')">Отмена</button>
+          <button type="button" class="btn btn-ghost" data-act="close-drawer" data-val="user-drawer">Отмена</button>
           <button type="submit" class="btn btn-primary">Сохранить</button>
         </div>
       </form>
@@ -792,11 +777,11 @@
 
   <!-- DRAWER: SHARE / QR / JSON -->
   <div id="share-drawer" class="drawer hidden">
-    <div class="drawer-bg" onclick="closeDrawer('share-drawer')"></div>
+    <div class="drawer-bg" data-act="close-drawer" data-val="share-drawer"></div>
     <div class="drawer-panel wide">
       <div class="drawer-head">
         <h3 id="share-drawer-title">Подключение клиента</h3>
-        <button class="btn-icon" onclick="closeDrawer('share-drawer')">✕</button>
+        <button class="btn-icon" data-act="close-drawer" data-val="share-drawer">✕</button>
       </div>
       <div class="drawer-body">
         <div class="qr-card">
@@ -805,8 +790,8 @@
             <strong>Отсканируй в Sherme VPN</strong>
             <p class="sub">Или скопируй ссылку <code>vsm://</code> и вставь в приложении на Windows / Android.</p>
             <div class="btn-row" style="margin-top:10px">
-              <button class="btn btn-primary btn-sm" onclick="copyText(document.getElementById('share-uri').value)">Копировать vsm://</button>
-              <button class="btn btn-secondary btn-sm" onclick="downloadClientJSON()">Скачать client.json</button>
+              <button class="btn btn-primary btn-sm" data-act="copy-input" data-val="share-uri">Копировать vsm://</button>
+              <button class="btn btn-secondary btn-sm" data-act="download-json">Скачать client.json</button>
             </div>
           </div>
         </div>
@@ -814,14 +799,14 @@
           <label>Ссылка для подключения (vsm://)</label>
           <div class="input-row">
             <input id="share-uri" class="input mono" type="text" readonly>
-            <button class="btn btn-secondary btn-sm" onclick="copyText(document.getElementById('share-uri').value)">Копировать</button>
+            <button class="btn btn-secondary btn-sm" data-act="copy-input" data-val="share-uri">Копировать</button>
           </div>
         </div>
         <div class="field">
           <label>Ссылка подписки (автообновление)</label>
           <div class="input-row">
             <input id="share-sub" class="input mono" type="text" readonly>
-            <button class="btn btn-secondary btn-sm" onclick="copyText(document.getElementById('share-sub').value)">Копировать</button>
+            <button class="btn btn-secondary btn-sm" data-act="copy-input" data-val="share-sub">Копировать</button>
           </div>
         </div>
         <div class="field">
@@ -834,11 +819,11 @@
 
   <!-- DRAWER: BULK CREATE -->
   <div id="bulk-modal" class="drawer hidden">
-    <div class="drawer-bg" onclick="closeDrawer('bulk-modal')"></div>
+    <div class="drawer-bg" data-act="close-drawer" data-val="bulk-modal"></div>
     <div class="drawer-panel">
       <div class="drawer-head">
         <h3>Создать клиентов пачкой</h3>
-        <button class="btn-icon" onclick="closeDrawer('bulk-modal')">✕</button>
+        <button class="btn-icon" data-act="close-drawer" data-val="bulk-modal">✕</button>
       </div>
       <form id="bulk-form" class="drawer-body">
         <div class="grid-2">
@@ -870,7 +855,7 @@
           <input id="b-note" class="input" type="text" placeholder="Друзьям">
         </div>
         <div class="drawer-foot">
-          <button type="button" class="btn btn-ghost" onclick="closeDrawer('bulk-modal')">Отмена</button>
+          <button type="button" class="btn btn-ghost" data-act="close-drawer" data-val="bulk-modal">Отмена</button>
           <button type="submit" class="btn btn-primary">Создать</button>
         </div>
       </form>

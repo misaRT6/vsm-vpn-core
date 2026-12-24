@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/hashicorp/yamux"
 
 	"vsm-core/pkg/camouflage"
 	"vsm-core/pkg/proto"
@@ -47,16 +46,27 @@ type TransportTuning struct {
 	YamuxWindowMB        int `json:"yamuxWindowMb,omitempty"`        // default 4
 	HandshakeTimeoutSec  int `json:"handshakeTimeoutSec,omitempty"`  // default 15
 	UDPSessionTimeoutSec int `json:"udpSessionTimeoutSec,omitempty"` // default 90
+	// PacketDownlinkMaxSec — верхняя граница жизни downlink-GET packet-up (сек).
+	// Фактический срок случаен в [45, max]; по умолчанию 45–55 c (60s origin
+	// timeout Яндекс CDN / CDNvideo / cdnnow!), до 90 c под Cloudflare.
+	PacketDownlinkMaxSec int `json:"packetDownlinkMaxSec,omitempty"`
 }
 
 type ClientProfileDefaults struct {
-	UTLSFingerprint string                    `json:"utlsFingerprint,omitempty"` // chrome | firefox | safari | edge | ios | random
-	PoolSize        int                       `json:"poolSize,omitempty"`        // default 4
-	RotationMinutes int                       `json:"rotationMinutes,omitempty"` // default 45
-	DoHServer       string                    `json:"dohServer,omitempty"`       // default https://1.1.1.1/dns-query
-	EdgeIP          string                    `json:"edgeIp,omitempty"`
-	TLSFragment     camouflage.TLSFragConfig  `json:"tlsFragment,omitempty"`
-	EcoCache        camouflage.EcoCacheConfig `json:"ecoCache,omitempty"`
+	UTLSFingerprint string `json:"utlsFingerprint,omitempty"` // chrome | firefox | safari | edge | ios | random
+	PoolSize        int    `json:"poolSize,omitempty"`        // default 4
+	RotationMinutes int    `json:"rotationMinutes,omitempty"` // default 45
+	DoHServer       string `json:"dohServer,omitempty"`       // default https://1.1.1.1/dns-query
+	EdgeIP          string `json:"edgeIp,omitempty"`
+	// Transport — транспорт по умолчанию для новых профилей: "xhttp" (default) | "ws".
+	Transport string `json:"transport,omitempty"`
+	// XHTTPMode — режим XHTTP: "stream-one" (default) | "packet-up"
+	// (packet-up — под буферизирующие CDN: Яндекс CDN / CDNvideo / TurboFlair / cdnnow! / Cloudflare).
+	XHTTPMode string `json:"xhttpMode,omitempty"`
+	// FallbackBaseURLs — резервные CDN-домены для Multi-CDN failover.
+	FallbackBaseURLs []string                  `json:"fallbackBaseUrls,omitempty"`
+	TLSFragment      camouflage.TLSFragConfig  `json:"tlsFragment,omitempty"`
+	EcoCache         camouflage.EcoCacheConfig `json:"ecoCache,omitempty"`
 }
 
 type ActiveSessionInfo struct {
@@ -75,8 +85,8 @@ type liveSession struct {
 	ip          string
 	connectedAt int64
 	streams     *atomic.Int32
-	bytesUp     atomic.Int64
-	bytesDown   atomic.Int64
+	bytesUp     *atomic.Int64
+	bytesDown   *atomic.Int64
 	closeFn     func()
 }
 
@@ -895,12 +905,7 @@ func (s *EdgeServer) handleXHTTP(
 	w http.ResponseWriter,
 	r *http.Request,
 	rp *httputil.ReverseProxy,
-	allowPrivate bool,
-	blockedDomains []string,
-	blockedCIDRs []*net.IPNet,
-	blockedPorts []uint16,
 	rateLimit int,
-	tuning TransportTuning,
 ) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -961,62 +966,19 @@ func (s *EdgeServer) handleXHTTP(
 		return
 	}
 
-	uc := s.getOrCreateUserCounters(keys.UserName)
-	var sessionStreams atomic.Int32
 	sessID := fmt.Sprintf("vsm-h2-%d", s.sessSeq.Add(1))
 	reqCtx, cancelReq := context.WithCancel(r.Context())
 	defer cancelReq()
 
-	ls := &liveSession{
-		id:          sessID,
-		user:        keys.UserName,
-		ip:          clientIP,
-		connectedAt: time.Now().Unix(),
-		streams:     &sessionStreams,
-		closeFn:     func() { cancelReq(); _ = r.Body.Close() },
-	}
-
-	s.liveSessMu.Lock()
-	if uk, ok := s.userReg.Get(keys.UserName); ok {
-		if uk.MaxSessions > 0 && int(uc.activeSessions.Load()) >= uk.MaxSessions {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Max sessions limit reached (%d)", uk.MaxSessions))
-			antiProbeJitterDelay()
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, "Traffic quota exceeded")
-			antiProbeJitterDelay()
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-	}
-	if tuning.MaxGlobalSessions > 0 && int(s.activeSessions.Load()) >= tuning.MaxGlobalSessions {
-		s.liveSessMu.Unlock()
-		s.handshakesFail.Add(1)
-		s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Global max sessions reached (%d)", tuning.MaxGlobalSessions))
-		antiProbeJitterDelay()
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	// Единый lifecycle: атомарная проверка лимитов + резервация слота.
+	v, deny := s.admitSession(sessID, keys.UserName, clientIP, "XHTTP/H2 tunnel", func() { cancelReq(); _ = r.Body.Close() })
+	if v == nil {
+		denyRespondHTTP(s, "XHTTP", clientIP, keys.UserName, deny, w)
 		return
 	}
-	s.liveSess[sessID] = ls
-	s.activeSessions.Add(1)
-	uc.activeSessions.Add(1)
-	s.liveSessMu.Unlock()
-
-	defer func() {
-		s.liveSessMu.Lock()
-		delete(s.liveSess, sessID)
-		s.liveSessMu.Unlock()
-		s.activeSessions.Add(-1)
-		uc.activeSessions.Add(-1)
-		uc.lastSeen.Store(time.Now().Unix())
-		s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM XHTTP tunnel closed (%s)", sessID))
-	}()
+	defer v.release()
+	acl := s.aclSnapshot()
+	tu := resolveYamuxTunables(s.tuningLocked())
 
 	// Отправляем ответ в стиле реального HLS видео-сегмента (.ts) + ACK-фрейм
 	w.Header().Set("Content-Type", "video/mp2t")
@@ -1048,95 +1010,18 @@ func (s *EdgeServer) handleXHTTP(
 		_ = aeadConn.Close()
 	}()
 
-	s.liveSessMu.Lock()
-	ls.closeFn = func() { _ = aeadConn.Close() }
-	s.liveSessMu.Unlock()
+	v.bindCloser(func() { _ = aeadConn.Close() })
+	v.established()
 
-	s.handshakesOK.Add(1)
-	uc.lastSeen.Store(time.Now().Unix())
-	uc.lastIP.Store(clientIP)
-	s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM XHTTP/H2 tunnel established (%s)", sessID))
+	aeadConn.SetTrafficHook(s.trafficHook(v, func() { _ = aeadConn.Close() }))
 
-	aeadConn.SetTrafficHook(func(sent, recv int64) {
-		if sent > 0 {
-			s.totalDnBytes.Add(sent)
-			uc.bytesDown.Add(sent)
-			ls.bytesDown.Add(sent)
-		}
-		if recv > 0 {
-			s.totalUpBytes.Add(recv)
-			uc.bytesUp.Add(recv)
-			ls.bytesUp.Add(recv)
-		}
-		now := time.Now().Unix()
-		uc.lastSeen.Store(now)
-		if uk, ok := s.userReg.Get(keys.UserName); !ok || !uk.Enabled ||
-			(uk.ExpiresAt > 0 && now > uk.ExpiresAt) ||
-			(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
-			go func() { _ = aeadConn.Close() }()
-		}
-	})
-
-	winMB := tuning.YamuxWindowMB
-	if winMB <= 0 {
-		winMB = 16
-	}
-	maxStr := tuning.MaxStreamsPerSession
-	if maxStr <= 0 {
-		maxStr = MaxStreamsPerSession
-	}
-	udpTimeout := tuning.UDPSessionTimeoutSec
-	if udpTimeout <= 0 {
-		udpTimeout = 90
-	}
-
-	ymCfg := yamux.DefaultConfig()
-	ymCfg.EnableKeepAlive = false
-	ymCfg.ConnectionWriteTimeout = 30 * time.Second
-	ymCfg.MaxStreamWindowSize = uint32(winMB) * 1024 * 1024
-	ymCfg.AcceptBacklog = 1024
-	ymCfg.LogOutput = io.Discard
-
-	sess, err := yamux.Server(aeadConn, ymCfg)
-	if err != nil {
-		return
-	}
-	defer sess.Close()
-
-	for {
-		stream, err := sess.AcceptStream()
-		if err != nil {
-			return
-		}
-		if uk, ok := s.userReg.Get(keys.UserName); ok {
-			if !uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt) ||
-				(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
-				_ = stream.Close()
-				_ = sess.Close()
-				return
-			}
-		}
-		if int(sessionStreams.Add(1)) > maxStr {
-			sessionStreams.Add(-1)
-			_ = stream.Close()
-			continue
-		}
-		s.activeStreams.Add(1)
-		go handleYamuxStream(stream, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts, udpTimeout, func() {
-			sessionStreams.Add(-1)
-			s.activeStreams.Add(-1)
-		})
-	}
+	s.runYamuxServerOnConn(aeadConn, keys.UserName, v, acl, tu, nil)
 }
 
 func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
 	rp := s.reverseProxy
 	relayURL := s.relayURL
-	allowPrivate := s.cfg.AllowPrivate
-	blockedDomains := append([]string(nil), s.cfg.BlockedDomains...)
-	blockedCIDRs := append([]*net.IPNet(nil), s.blockedNets...)
-	blockedPorts := append([]uint16(nil), s.cfg.BlockedPorts...)
 	rateLimit := s.cfg.RateLimitPerMin
 	tuning := s.cfg.Transport
 	s.cfgMu.RUnlock()
@@ -1148,7 +1033,7 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.handlePacketUpPOST(w, r, rp, sidHex, seq, channel)
 			return
 		}
-		s.handleXHTTP(w, r, rp, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts, rateLimit, tuning)
+		s.handleXHTTP(w, r, rp, rateLimit)
 		return
 	}
 
@@ -1216,60 +1101,17 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uc := s.getOrCreateUserCounters(keys.UserName)
-	var sessionStreams atomic.Int32
 	sessID := fmt.Sprintf("vsm-%d", s.sessSeq.Add(1))
-	ls := &liveSession{
-		id:          sessID,
-		user:        keys.UserName,
-		ip:          clientIP,
-		connectedAt: time.Now().Unix(),
-		streams:     &sessionStreams,
-		closeFn:     func() { _ = ws.Close() },
-	}
 
-	// Атомарная проверка лимитов и резервация слота под liveSessMu устраняет TOCTOU-гонку.
-	s.liveSessMu.Lock()
-	if uk, ok := s.userReg.Get(keys.UserName); ok {
-		if uk.MaxSessions > 0 && int(uc.activeSessions.Load()) >= uk.MaxSessions {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Max sessions limit reached (%d)", uk.MaxSessions))
-			antiProbeJitterDelay()
-			_ = ws.Close()
-			return
-		}
-		if uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, "Traffic quota exceeded")
-			antiProbeJitterDelay()
-			_ = ws.Close()
-			return
-		}
-	}
-	if tuning.MaxGlobalSessions > 0 && int(s.activeSessions.Load()) >= tuning.MaxGlobalSessions {
-		s.liveSessMu.Unlock()
-		s.handshakesFail.Add(1)
-		s.AddLog("WARN", "ACL", clientIP, keys.UserName, fmt.Sprintf("Global max sessions reached (%d)", tuning.MaxGlobalSessions))
-		antiProbeJitterDelay()
-		_ = ws.Close()
+	// Единый lifecycle: атомарная проверка лимитов + резервация слота (TOCTOU невозможен).
+	v, deny := s.admitSession(sessID, keys.UserName, clientIP, "tunnel", func() { _ = ws.Close() })
+	if v == nil {
+		denyRespondWS(s, clientIP, keys.UserName, deny, func() { _ = ws.Close() })
 		return
 	}
-	s.liveSess[sessID] = ls
-	s.activeSessions.Add(1)
-	uc.activeSessions.Add(1)
-	s.liveSessMu.Unlock()
-
-	defer func() {
-		s.liveSessMu.Lock()
-		delete(s.liveSess, sessID)
-		s.liveSessMu.Unlock()
-		s.activeSessions.Add(-1)
-		uc.activeSessions.Add(-1)
-		uc.lastSeen.Store(time.Now().Unix())
-		s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM tunnel closed (%s)", sessID))
-	}()
+	defer v.release()
+	acl := s.aclSnapshot()
+	tu := resolveYamuxTunables(s.tuningLocked())
 
 	// Отправляем ackPacket ДО запуска NewAEADWSConn (и его горутины runJitterHeartbeat),
 	// исключая гонку конкурентной записи в gorilla/websocket.
@@ -1281,88 +1123,12 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = ws.SetWriteDeadline(time.Time{})
 
 	aeadConn := proto.NewAEADWSConn(ws, false, keys)
-	s.liveSessMu.Lock()
-	ls.closeFn = func() { _ = aeadConn.Close() }
-	s.liveSessMu.Unlock()
+	v.bindCloser(func() { _ = aeadConn.Close() })
+	v.established()
 
-	s.handshakesOK.Add(1)
-	uc.lastSeen.Store(time.Now().Unix())
-	uc.lastIP.Store(clientIP)
-	s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM tunnel established (%s)", sessID))
+	aeadConn.SetTrafficHook(s.trafficHook(v, func() { _ = aeadConn.Close() }))
 
-	aeadConn.SetTrafficHook(func(sent, recv int64) {
-		if sent > 0 {
-			s.totalDnBytes.Add(sent)
-			uc.bytesDown.Add(sent)
-			ls.bytesDown.Add(sent)
-		}
-		if recv > 0 {
-			s.totalUpBytes.Add(recv)
-			uc.bytesUp.Add(recv)
-			ls.bytesUp.Add(recv)
-		}
-		now := time.Now().Unix()
-		uc.lastSeen.Store(now)
-		// Мгновенная отсечка активной сессии при превышении квоты трафика, отключении или истечении срока.
-		if uk, ok := s.userReg.Get(keys.UserName); !ok || !uk.Enabled ||
-			(uk.ExpiresAt > 0 && now > uk.ExpiresAt) ||
-			(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
-			go func() { _ = aeadConn.Close() }()
-		}
-	})
-
-	winMB := tuning.YamuxWindowMB
-	if winMB <= 0 {
-		winMB = 16
-	}
-	maxStr := tuning.MaxStreamsPerSession
-	if maxStr <= 0 {
-		maxStr = MaxStreamsPerSession
-	}
-	udpTimeout := tuning.UDPSessionTimeoutSec
-	if udpTimeout <= 0 {
-		udpTimeout = 90
-	}
-
-	ymCfg := yamux.DefaultConfig()
-	// Отключаем периодический yamux keepalive (устраняет 47-секундный пик в простое — живучесть держит рандомный jitterHeartbeat)
-	ymCfg.EnableKeepAlive = false
-	ymCfg.ConnectionWriteTimeout = 30 * time.Second
-	ymCfg.MaxStreamWindowSize = uint32(winMB) * 1024 * 1024
-	ymCfg.AcceptBacklog = 1024
-	ymCfg.LogOutput = io.Discard
-
-	sess, err := yamux.Server(aeadConn, ymCfg)
-	if err != nil {
-		_ = aeadConn.Close()
-		return
-	}
-	defer sess.Close()
-
-	for {
-		stream, err := sess.AcceptStream()
-		if err != nil {
-			return
-		}
-		if uk, ok := s.userReg.Get(keys.UserName); ok {
-			if !uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt) ||
-				(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
-				_ = stream.Close()
-				_ = sess.Close()
-				return
-			}
-		}
-		if int(sessionStreams.Add(1)) > maxStr {
-			sessionStreams.Add(-1)
-			_ = stream.Close()
-			continue
-		}
-		s.activeStreams.Add(1)
-		go handleYamuxStream(stream, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts, udpTimeout, func() {
-			sessionStreams.Add(-1)
-			s.activeStreams.Add(-1)
-		})
-	}
+	s.runYamuxServerOnConn(aeadConn, keys.UserName, v, acl, tu, nil)
 }
 
 func handleYamuxStream(stream net.Conn, allowPrivate bool, blockedDomains []string, blockedCIDRs []*net.IPNet, blockedPorts []uint16, udpTimeoutSec int, onDone func()) {

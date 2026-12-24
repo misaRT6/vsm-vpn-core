@@ -74,7 +74,7 @@ type packetSession struct {
 
 	lastSeen  atomic.Int64 // unix sec последней активности
 	closeOnce sync.Once
-	closeFn   func() // полная остановка (регистрация в liveSess)
+	sess      *vsmSession // единый lifecycle (kick/квота/реестр liveSess)
 }
 
 func (ps *packetSession) touch() {
@@ -83,11 +83,11 @@ func (ps *packetSession) touch() {
 
 func (ps *packetSession) close() {
 	ps.closeOnce.Do(func() {
-		if ps.closeFn != nil {
-			ps.closeFn()
+		// Единый lifecycle: гасит транспортный конн и reorder одним closer-ом.
+		if ps.sess != nil {
+			ps.sess.close()
+			return
 		}
-		// Останавливаем watchdog reorder-буфера (иначе утечка горутины на сессию).
-		ps.reorder.Close()
 	})
 }
 
@@ -341,6 +341,20 @@ func (s *EdgeServer) handlePacketUpPOST(
 	ps.reorder.Push(seq, data)
 	s.totalUpBytes.Add(int64(len(data)))
 
+	// Учёт uplink-трафика пользователя (раньше учитывался только суммарный
+	// счётчик — квоты трафика для packet-up не работали на uplink-пути)
+	// и мгновенная отсечка сессии при превышении квоты.
+	if v := ps.sess; v != nil {
+		v.uc.bytesUp.Add(int64(len(data)))
+		v.uc.lastSeen.Store(time.Now().Unix())
+		v.bytesUp.Add(int64(len(data)))
+		if uk, ok := s.userReg.Get(ps.user); ok &&
+			(uk.TrafficLimitBytes > 0 && (v.uc.bytesUp.Load()+v.uc.bytesDown.Load()) >= uk.TrafficLimitBytes ||
+				!uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt)) {
+			ps.close()
+		}
+	}
+
 	// CDN-совместимый ответ: 200 c коротким mp2t-телом (как ответ HLS-энкодера).
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
@@ -368,30 +382,6 @@ func (s *EdgeServer) handlePacketUpHandshake(
 		return
 	}
 
-	uc := s.getOrCreateUserCounters(keys.UserName)
-
-	// Квоты по общему коду live-сессий (тот же принцип, что в handleXHTTP).
-	s.liveSessMu.Lock()
-	if uk, ok := s.userReg.Get(keys.UserName); ok {
-		if uk.MaxSessions > 0 && int(uc.activeSessions.Load()) >= uk.MaxSessions {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, "packet-up: max sessions limit reached")
-			antiProbeJitterDelay()
-			decoy()
-			return
-		}
-		if uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes {
-			s.liveSessMu.Unlock()
-			s.handshakesFail.Add(1)
-			s.AddLog("WARN", "ACL", clientIP, keys.UserName, "packet-up: traffic quota exceeded")
-			antiProbeJitterDelay()
-			decoy()
-			return
-		}
-	}
-	s.liveSessMu.Unlock()
-
 	reorder := proto.NewReorderBuffer(1, proto.MaxReorderWindow, packetStallTimeout, 512)
 	ps := &packetSession{
 		sid:       sid,
@@ -407,62 +397,45 @@ func (s *EdgeServer) handlePacketUpHandshake(
 	vconn := newPacketServerConn(ps, clientIP, context.Background())
 	ps.vconn = vconn
 
-	// Регистрация live-сессии (панель, kick, квоты).
+	// Единый lifecycle: атомарная проверка лимитов (включая MaxGlobalSessions —
+	// раньше packet-up её пропускал) + резервация слота без TOCTOU между
+	// проверкой и регистрацией.
 	sessID := fmt.Sprintf("vsm-pkt-%s", ps.sidHex[:12])
-	var sessionStreams atomic.Int32
-	ls := &liveSession{
-		id:          sessID,
-		user:        keys.UserName,
-		ip:          clientIP,
-		connectedAt: time.Now().Unix(),
-		streams:     &sessionStreams,
+	v, deny := s.admitSession(sessID, keys.UserName, clientIP, "packet-up session", func() { _ = vconn.Close() })
+	if v == nil {
+		s.denyLog("packet-up", clientIP, keys.UserName, deny)
+		antiProbeJitterDelay()
+		decoy()
+		return
 	}
-	ps.closeFn = func() {
-		vconn.Close()
-	}
-	ls.closeFn = ps.close
-	s.liveSessMu.Lock()
-	s.liveSess[sessID] = ls
-	s.liveSessMu.Unlock()
-	s.activeSessions.Add(1)
-	uc.activeSessions.Add(1)
+	ps.sess = v
+	v.bindCloser(func() {
+		_ = vconn.Close()
+		// Останавливаем watchdog reorder-буфера (иначе утечка горутины на сессию).
+		ps.reorder.Close()
+	})
 
 	// Очистка сессии (реестр, liveSess, счётчики) выполняется в defer
 	// runPacketYamuxAcceptor — при закрытии vconn/yamux, а не при возврате
 	// из этого handler-a (handshake-POST отвечает немедленно).
 
 	s.packetReg().add(ps)
-	s.handshakesOK.Add(1)
-	uc.lastSeen.Store(time.Now().Unix())
-	uc.lastIP.Store(clientIP)
-	s.AddLog("INFO", "AUTH", clientIP, keys.UserName, fmt.Sprintf("VSM packet-up session opened (%s)", sessID))
+	v.established()
 
-	// Учёт downlink-трафика из Write виртуального конна.
-	lsRef := ls
+	// Учёт downlink-трафика из Write виртуального конна + мгновенная отсечка по
+	// квоте (раньше packet-up не имел kick-механики на трафик-пути).
+	hook := s.trafficHook(v, func() { _ = vconn.Close() })
 	vconn.onDown = func(n int64) {
-		s.totalDnBytes.Add(n)
-		uc.bytesDown.Add(n)
-		lsRef.bytesDown.Add(n)
+		hook(n, 0)
 	}
 
 	// yamux-акцептор: живёт в фоне, пока жива packet-up сессия (переоткрытие GET-ов
 	// его не касается — Zero-Drop Resumption). POST handshake отвечает сразу,
 	// чтобы клиент не ждал завершения акцептора.
-	winMB := s.cfg.Transport.YamuxWindowMB
-	if winMB <= 0 {
-		winMB = 16
-	}
-	maxStr := s.cfg.Transport.MaxStreamsPerSession
-	if maxStr <= 0 {
-		maxStr = MaxStreamsPerSession
-	}
-	udpTimeout := s.cfg.Transport.UDPSessionTimeoutSec
-	if udpTimeout <= 0 {
-		udpTimeout = 90
-	}
-	ymCfg := s.packetYamuxConfig(winMB)
+	tu := resolveYamuxTunables(s.tuningLocked())
+	acl := s.aclSnapshot()
 
-	go s.runPacketYamuxAcceptor(ps, uc, &sessionStreams, maxStr, udpTimeout, ymCfg)
+	go s.runPacketYamuxAcceptor(ps, v, acl, tu)
 
 	// Ответ на handshake-POST.
 	w.Header().Set("Content-Type", "video/mp2t")
@@ -474,26 +447,17 @@ func (s *EdgeServer) handlePacketUpHandshake(
 // runPacketYamuxAcceptor держит yamux-сессию поверх виртуального конна до закрытия сессии.
 func (s *EdgeServer) runPacketYamuxAcceptor(
 	ps *packetSession,
-	uc *userCounters,
-	sessionStreams *atomic.Int32,
-	maxStr int,
-	udpTimeout int,
-	ymCfg *yamux.Config,
+	v *vsmSession,
+	acl aclSnapshot,
+	tu yamuxTunables,
 ) {
 	// Полная очистка при завершении (идемпотентна — её также дергает reaper/kick).
 	defer func() {
 		s.packetReg().remove(ps.sid)
-		sessID := fmt.Sprintf("vsm-pkt-%s", ps.sidHex[:12])
-		s.liveSessMu.Lock()
-		delete(s.liveSess, sessID)
-		s.liveSessMu.Unlock()
-		s.activeSessions.Add(-1)
-		uc.activeSessions.Add(-1)
-		uc.lastSeen.Store(time.Now().Unix())
-		s.AddLog("INFO", "AUTH", ps.createdIP, ps.user, fmt.Sprintf("VSM packet-up session closed (%s)", sessID))
+		v.release()
 	}()
 
-	streamSess, yerr := yamux.Server(ps.vconn, ymCfg)
+	streamSess, yerr := yamux.Server(ps.vconn, yamuxServerConfig(tu.winMB))
 	if yerr != nil {
 		return
 	}
@@ -505,42 +469,7 @@ func (s *EdgeServer) runPacketYamuxAcceptor(
 		_ = streamSess.Close()
 	}()
 
-	for {
-		stream, aerr := streamSess.AcceptStream()
-		if aerr != nil {
-			return
-		}
-		if uk, ok := s.userReg.Get(ps.user); ok {
-			if !uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt) ||
-				(uk.TrafficLimitBytes > 0 && (uc.bytesUp.Load()+uc.bytesDown.Load()) >= uk.TrafficLimitBytes) {
-				_ = stream.Close()
-				_ = streamSess.Close()
-				return
-			}
-		}
-		if int(sessionStreams.Add(1)) > maxStr {
-			sessionStreams.Add(-1)
-			_ = stream.Close()
-			continue
-		}
-		s.activeStreams.Add(1)
-		go handleYamuxStream(stream, s.cfg.AllowPrivate, append([]string(nil), s.cfg.BlockedDomains...),
-			append([]*net.IPNet(nil), s.blockedNets...), append([]uint16(nil), s.cfg.BlockedPorts...), udpTimeout, func() {
-				sessionStreams.Add(-1)
-				s.activeStreams.Add(-1)
-			})
-	}
-}
-
-// packetYamuxConfig — единый конфиг yamux для packet-up сессий.
-func (s *EdgeServer) packetYamuxConfig(winMB int) *yamux.Config {
-	ymCfg := yamux.DefaultConfig()
-	ymCfg.EnableKeepAlive = false
-	ymCfg.ConnectionWriteTimeout = 30 * time.Second
-	ymCfg.MaxStreamWindowSize = uint32(winMB) * 1024 * 1024
-	ymCfg.AcceptBacklog = 1024
-	ymCfg.LogOutput = io.Discard
-	return ymCfg
+	s.serveYamuxStreams(streamSess, ps.user, v, acl, tu, nil)
 }
 
 // packetRandInt — крипто-случайное целое в [min, max] для локальных нужд packet-up.
@@ -610,8 +539,20 @@ func (s *EdgeServer) handlePacketUpGET(
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	// Мягкое закрытие через 75–90 с — до 100s принудительного таймаута Cloudflare.
-	lifetime := packetDownlinkLifetimeMin + time.Duration(packetRandInt(0, int((packetDownlinkLifetimeMax-packetDownlinkLifetimeMin)/time.Second)))*time.Second
+	// Мягкое закрытие в пределах ротации: случайный срок в [45, PacketDownlinkMaxSec]
+	// сек — до принудительных таймаутов CDN (60s origin — РФ CDN, 100s Cloudflare).
+	maxSec := s.tuningLocked().PacketDownlinkMaxSec
+	if maxSec <= 0 {
+		maxSec = 55
+	}
+	if maxSec > 90 {
+		maxSec = 90
+	}
+	minSec := 45
+	if maxSec < minSec {
+		minSec = maxSec
+	}
+	lifetime := time.Duration(minSec)*time.Second + time.Duration(packetRandInt(0, maxSec-minSec))*time.Second
 	reqCtx, cancelReq := context.WithTimeout(r.Context(), lifetime)
 	defer cancelReq()
 

@@ -7,6 +7,8 @@ const state = {
   logs: [],
   logPaused: false,
   utlsFP: 'chrome',
+  cdnTransport: 'xhttp',
+  cdnXHTTPMode: 'packet-up',
   shareUserName: '',
   shareClientJson: null,
   pollTimer: null,
@@ -90,7 +92,7 @@ function renderDonut(elId, pct, color) {
       <circle cx="29" cy="29" r="${r}" fill="none" stroke="${color}" stroke-width="5"
         stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"
         stroke-linecap="round" transform="rotate(-90 29 29)"/>
-      <text x="29" y="33" text-anchor="middle" fill="#eef2f9" font-size="11.5" font-family="monospace" font-weight="600">${p}%</text>
+      <text x="29" y="33" text-anchor="middle" fill="currentColor" font-size="11.5" font-family="monospace" font-weight="600">${p}%</text>
     </svg>`;
 }
 
@@ -170,6 +172,12 @@ function bindSeg(containerId, cb) {
 bindSeg('client-filter-seg', val => { state.clientFilter = val; renderUsers(); });
 bindSeg('log-level-seg', val => { state.logLevel = val; loadLogs(); });
 bindSeg('utls-seg', val => { state.utlsFP = val; updateCamoPipeline(); });
+bindSeg('cd-transport-seg', val => {
+  const pair = transportPairOf(val);
+  state.cdnTransport = pair.transport;
+  state.cdnXHTTPMode = pair.xhttpMode;
+  setCdnModeUI(val);
+});
 bindSeg('camo-strat-seg', val => {
   document.getElementById('camo-strategy').value = val;
   updateCamoPipeline();
@@ -221,6 +229,26 @@ function applyOptimalDPI() {
   document.getElementById('cd-eco-pct').value = 3.0; document.getElementById('lbl-eco-pct').textContent = '3.0%';
   updateCamoPipeline();
   toast('Выставлены оптимальные настройки для ТСПУ/РФ — нажмите «Сохранить (Hot-Reload)»');
+}
+
+/* Пресет «Оптимально под CDN (РФ)»: packet-up + ротация GET 45–55 c + TLS-фрагментация.
+   Готов под буферизирующие CDN: Яндекс CDN / Gcore, TurboFlair, CDNvideo, cdnnow!. */
+function applyCDNRFPreset() {
+  const pair = transportPairOf('packet-up');
+  state.cdnTransport = pair.transport;
+  state.cdnXHTTPMode = pair.xhttpMode;
+  setCdnModeUI('packet-up');
+  document.getElementById('cd-pd-max').value = 55;
+  document.getElementById('tr-pd-max').value = 55;
+  state.utlsFP = 'chrome';
+  document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === 'chrome'));
+  document.getElementById('cd-frag-en').checked = true;
+  document.getElementById('cd-frag-lmin').value = 120;
+  document.getElementById('cd-frag-lmax').value = 220;
+  document.getElementById('cd-frag-imin').value = 1;
+  document.getElementById('cd-frag-imax').value = 3;
+  updateCamoPipeline();
+  toast('Пресет «Оптимально под CDN (РФ)» выставлен — добавьте резервные CDN-домены и нажмите «Сохранить»');
 }
 
 async function loadAllInitial() {
@@ -352,7 +380,7 @@ async function loadSessions() {
         <td class="mono">${fmtUptime(now - s.connectedAt)}</td>
         <td class="mono"><span class="tag info">${s.streams}</span></td>
         <td class="mono">↑ ${fmtBytes(s.bytesUp)} • ↓ ${fmtBytes(s.bytesDown)}</td>
-        <td class="right"><button class="btn btn-danger btn-sm" onclick="kickSession('${esc(s.id)}')">Отключить</button></td>
+        <td class="right"><button class="btn btn-danger btn-sm" data-act="kick-session" data-val="${esc(s.id)}">Отключить</button></td>
       </tr>
     `).join('');
   } catch {}
@@ -428,10 +456,10 @@ function renderUsers() {
         <td class="mono sub">${esc(u.lastIp || '—')}<div>${fmtTime(u.lastSeen)}</div></td>
         <td class="right">
           <div class="btn-row" style="justify-content:flex-end">
-            <button class="btn btn-primary btn-sm" onclick="openShareDrawer('${esc(u.name)}')">QR / Конфиг</button>
-            <button class="btn btn-secondary btn-sm" onclick="openUserDrawer('${esc(u.name)}')">Изм.</button>
-            <button class="btn btn-ghost btn-sm" onclick="resetTraffic('${esc(u.name)}')">Сброс</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteUser('${esc(u.name)}')">✕</button>
+            <button class="btn btn-primary btn-sm" data-act="share" data-val="${esc(u.name)}">QR / Конфиг</button>
+            <button class="btn btn-secondary btn-sm" data-act="edit-user" data-val="${esc(u.name)}">Изм.</button>
+            <button class="btn btn-ghost btn-sm" data-act="reset-traffic" data-val="${esc(u.name)}">Сброс</button>
+            <button class="btn btn-danger btn-sm" data-act="delete-user" data-val="${esc(u.name)}">✕</button>
           </div>
         </td>
       </tr>`;
@@ -620,7 +648,7 @@ function addPageRow(pg = {}) {
     <td><input class="input mono pg-dmin" type="number" min="0" value="${pg.delayMinMs || 0}"></td>
     <td><input class="input mono pg-dmax" type="number" min="0" value="${pg.delayMaxMs || 0}"></td>
     <td style="text-align:center"><input class="pg-assets" type="checkbox" ${pg.fetchAssets !== false ? 'checked' : ''}></td>
-    <td><button class="btn btn-danger btn-sm" onclick="this.closest('tr').remove(); updateCamoPipeline()">✕</button></td>`;
+    <td><button class="btn btn-danger btn-sm" data-act="remove-page-row">✕</button></td>`;
   document.getElementById('camo-pages-tbody').appendChild(tr);
   updateCamoPipeline();
 }
@@ -679,10 +707,10 @@ async function probeDecoySite() {
     document.getElementById('probe-title').textContent = res.title || res.targetUrl;
     document.getElementById('probe-meta').textContent = `HTTP ${res.statusCode} • ${res.latencyMs}ms • ${res.serverHeader || 'server'}`;
     document.getElementById('probe-pages').innerHTML = (res.pages || []).map(p =>
-      `<button type="button" class="chip-btn mono" onclick="addPageRow({path:'${esc(p)}',weight:1,delayMinMs:140,delayMaxMs:480,fetchAssets:true})">+ ${esc(p)}</button>`
+      `<button type="button" class="chip-btn mono" data-act="add-page-path" data-val="${esc(p)}">+ ${esc(p)}</button>`
     ).join('') || '<span class="sub">Ссылки не найдены</span>';
     document.getElementById('probe-assets').innerHTML = (res.assets || []).map(a =>
-      `<button type="button" class="chip-btn mono" onclick="addAssetPath('${esc(a)}')">+ ${esc(a)}</button>`
+      `<button type="button" class="chip-btn mono" data-act="add-asset" data-val="${esc(a)}">+ ${esc(a)}</button>`
     ).join('') || '<span class="sub">Ассеты не найдены</span>';
     toast(`Найдено ${(res.pages||[]).length} страниц и ${(res.assets||[]).length} ассетов`);
   } catch (err) { toast(err.message, 'err'); }
@@ -727,6 +755,32 @@ async function saveCamouflage() {
 }
 
 /* TRANSPORT & ANTI-DPI */
+/* Транспорт: сег-контрол (stream-one | packet-up | wss) <-> (transport, xhttpMode).
+   Отдельные значения держим в state, чтобы сохранение не теряло поля. */
+function cdnModeOf(tr, xm) {
+  if (tr === 'ws' || tr === 'websocket') return 'wss';
+  return (xm === 'packet-up') ? 'packet-up' : 'stream-one';
+}
+function transportPairOf(mode) {
+  if (mode === 'wss') return { transport: 'ws', xhttpMode: 'stream-one' };
+  if (mode === 'packet-up') return { transport: 'xhttp', xhttpMode: 'packet-up' };
+  return { transport: 'xhttp', xhttpMode: 'stream-one' };
+}
+const CDN_MODE_HINTS = {
+  'stream-one': 'stream-one — один двунаправленный HTTP/2 POST: быстро на прямом соединении, но буферизирующие CDN могут ломать поток.',
+  'packet-up': 'packet-up — серия независимых POST + длинный GET: проходит через буферизирующие CDN (Яндекс CDN, CDNvideo, TurboFlair, cdnnow!, Cloudflare).',
+  'wss': 'WSS — резервный транспорт поверх WebSocket: работает там, где нет HTTP/2.',
+};
+const CDN_MODE_BADGES = { 'stream-one': 'warn', 'packet-up': 'ok', 'wss': 'info' };
+
+function setCdnModeUI(mode) {
+  document.querySelectorAll('#cd-transport-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === mode));
+  document.getElementById('cd-transport-hint').textContent = CDN_MODE_HINTS[mode] || '';
+  const badge = document.getElementById('cdn-mode-badge');
+  badge.textContent = mode;
+  badge.className = 'tag ' + (CDN_MODE_BADGES[mode] || 'info');
+}
+
 async function loadTransport() {
   try {
     const { transport: tr, clientDefaults: cd } = await api('api/transport');
@@ -736,6 +790,13 @@ async function loadTransport() {
     document.getElementById('tr-win').value = tr.yamuxWindowMb || 4;
     document.getElementById('tr-hs-timeout').value = tr.handshakeTimeoutSec || 15;
     document.getElementById('tr-udp-timeout').value = tr.udpSessionTimeoutSec || 90;
+    document.getElementById('tr-pd-max').value = tr.packetDownlinkMaxSec || 55;
+
+    setCdnModeUI(cdnModeOf(cd.transport, cd.xhttpMode));
+    state.cdnTransport = cd.transport || 'xhttp';
+    state.cdnXHTTPMode = cd.xhttpMode || 'packet-up';
+    document.getElementById('cd-fallback').value = (cd.fallbackBaseUrls || []).join(', ');
+    document.getElementById('cd-pd-max').value = cd.packetDownlinkMaxSec || 55;
 
     state.utlsFP = cd.utlsFingerprint || 'chrome';
     document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.utlsFP));
@@ -773,9 +834,14 @@ async function saveTransport() {
           yamuxWindowMb: parseInt(document.getElementById('tr-win').value, 10) || 4,
           handshakeTimeoutSec: parseInt(document.getElementById('tr-hs-timeout').value, 10) || 15,
           udpSessionTimeoutSec: parseInt(document.getElementById('tr-udp-timeout').value, 10) || 90,
+          packetDownlinkMaxSec: parseInt(document.getElementById('tr-pd-max').value, 10) || 55,
         },
         clientDefaults: {
           utlsFingerprint: state.utlsFP,
+          transport: state.cdnTransport || 'xhttp',
+          xhttpMode: state.cdnXHTTPMode || 'packet-up',
+          fallbackBaseUrls: document.getElementById('cd-fallback').value.split(',').map(s => s.trim()).filter(Boolean),
+          packetDownlinkMaxSec: parseInt(document.getElementById('cd-pd-max').value, 10) || 55,
           poolSize: parseInt(document.getElementById('cd-pool').value, 10) || 4,
           rotationMinutes: parseInt(document.getElementById('cd-rot').value, 10) || 45,
           dohServer: document.getElementById('cd-doh').value.trim(),
@@ -954,3 +1020,52 @@ async function restoreBackup(input) {
   try { await api('api/me'); showApp(); }
   catch { showLogin(); }
 })();
+
+/* Делегирование действий: весь интерактив идёт через data-act (эталон «Терминал оператора», без inline onclick). */
+const ACTS = {
+  'tab': el => switchTab(el.dataset.val),
+  'new-client': () => { switchTab('clients'); openUserDrawer(); },
+  'open-user-drawer': () => openUserDrawer(),
+  'edit-user': el => openUserDrawer(el.dataset.val),
+  'share': el => openShareDrawer(el.dataset.val),
+  'kick-session': el => kickSession(el.dataset.val),
+  'reset-traffic': el => resetTraffic(el.dataset.val),
+  'delete-user': el => deleteUser(el.dataset.val),
+  'reset-traffic-all': () => resetAllTraffic(),
+  'export-uris': () => exportAllURIs(),
+  'open-bulk': () => openBulkModal(),
+  'close-drawer': el => closeDrawer(el.dataset.val),
+  'gen-psk': () => genRandomPSK(),
+  'set-expire-days': el => setExpireDays(Number(el.dataset.val)),
+  'quick-streaming': () => quickSetupStreaming(),
+  'save-camouflage': () => saveCamouflage(),
+  'apply-preset': el => applyPreset(el.dataset.val),
+  'probe-decoy': () => probeDecoySite(),
+  'select-camo-mode': el => selectCamoMode(el.dataset.val),
+  'add-page-row': () => addPageRow(),
+  'add-page-path': el => addPageRow({ path: el.dataset.val, weight: 1, delayMinMs: 140, delayMaxMs: 480, fetchAssets: true }),
+  'add-asset': el => addAssetPath(el.dataset.val),
+  'remove-page-row': el => { const tr = el.closest('tr'); if (tr) tr.remove(); updateCamoPipeline(); },
+  'cdn-rf-preset': () => applyCDNRFPreset(),
+  'dpi-optimal': () => applyOptimalDPI(),
+  'save-transport': () => saveTransport(),
+  'load-sessions': () => loadSessions(),
+  'load-logs': () => loadLogs(),
+  'toggle-log-pause': () => toggleLogPause(),
+  'save-settings': () => saveSettings(),
+  'copy-input': el => copyText(document.getElementById(el.dataset.val).value),
+  'gen-tls': () => generateTLSCert(),
+  'download-json': () => downloadClientJSON(),
+};
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const fn = ACTS[el.dataset.act];
+  if (!fn) return;
+  ev.preventDefault();
+  fn(el);
+});
+
+/* Часы в командной строке (эталон: терминальная шапка). */
+const clockEl = document.getElementById('clock');
+if (clockEl) setInterval(() => { clockEl.textContent = new Date().toLocaleTimeString('ru-RU', { hour12: false }); }, 1000);

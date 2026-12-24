@@ -78,10 +78,12 @@ type AEADStreamConn struct {
 	writeCount atomic.Uint64
 	bytesSent  atomic.Int64
 	bytesRecv  atomic.Int64
-	onTraffic  func(sent, recv int64)
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	stopHB     chan struct{}
+
+	hookMu    sync.RWMutex // защищает onTraffic: хук ставится после старта jitter-heartbeat горутины
+	onTraffic func(sent, recv int64)
+	closed    atomic.Bool
+	closeOnce sync.Once
+	stopHB    chan struct{}
 }
 
 func NewAEADStreamConn(
@@ -130,7 +132,16 @@ func NewAEADStreamConn(
 }
 
 func (c *AEADStreamConn) SetTrafficHook(fn func(sent, recv int64)) {
+	c.hookMu.Lock()
 	c.onTraffic = fn
+	c.hookMu.Unlock()
+}
+
+func (c *AEADStreamConn) trafficHook() func(sent, recv int64) {
+	c.hookMu.RLock()
+	fn := c.onTraffic
+	c.hookMu.RUnlock()
+	return fn
 }
 
 func (c *AEADStreamConn) TrafficStats() (sent, recv int64) {
@@ -226,8 +237,8 @@ func (c *AEADStreamConn) sendFrame(chunk []byte, forcedPad int) error {
 	}
 	if len(chunk) > 0 {
 		c.bytesSent.Add(int64(len(chunk)))
-		if c.onTraffic != nil {
-			c.onTraffic(int64(len(chunk)), 0)
+		if fn := c.trafficHook(); fn != nil {
+			fn(int64(len(chunk)), 0)
 		}
 	}
 	return nil
@@ -274,8 +285,8 @@ func (c *AEADStreamConn) Read(p []byte) (int, error) {
 			continue
 		}
 		c.bytesRecv.Add(int64(realLen))
-		if c.onTraffic != nil {
-			c.onTraffic(0, int64(realLen))
+		if fn := c.trafficHook(); fn != nil {
+			fn(0, int64(realLen))
 		}
 		c.readBuf = plain[:FrameHdrSize+realLen]
 		c.readOffset = FrameHdrSize

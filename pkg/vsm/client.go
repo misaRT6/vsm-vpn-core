@@ -55,16 +55,17 @@ type Client struct {
 	userID    [8]byte
 	browser   *camouflage.BrowserEngine
 
-	mu            sync.RWMutex
-	slots         []*poolSlot
-	curVisit      *camouflage.SessionContext
-	vpnBytes      atomic.Int64
-	rrCounter     atomic.Uint64
-	scalingUp     atomic.Bool
-	xhttpDisabled atomic.Bool
-	runCtx        context.Context
-	cancel        context.CancelFunc
-	closed        atomic.Bool
+	mu             sync.RWMutex
+	slots          []*poolSlot
+	curVisit       *camouflage.SessionContext
+	vpnBytes       atomic.Int64
+	rrCounter      atomic.Uint64
+	scalingUp      atomic.Bool
+	xhttpDisabled  atomic.Bool
+	dialFailStreak atomic.Int64 // серия неудач поднятия туннеля (триггер смены CDN)
+	runCtx         context.Context
+	cancel         context.CancelFunc
+	closed         atomic.Bool
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -304,12 +305,14 @@ func (c *Client) Start(parentCtx context.Context) error {
 	defer initCancel()
 
 	log.Printf("[vsm-client] эмулируем заход на сайт (лимит %v)...", timeout)
-	visit, err := c.browser.EmulateVisit(initCtx)
+	// Multi-CDN: при недоступности текущего CDN ensureVisitWithFailover сам
+	// переключится и выполнит натуральный заход УЖЕ на новом CDN.
+	visit, err := c.ensureVisitWithFailover(initCtx, "start probe failed")
 	if err != nil {
 		cancel()
 		return err
 	}
-	log.Printf("[vsm-client] выбран живой канал #%s (сегментов для кэша: %d)", visit.Channel, len(visit.SegmentURLs))
+	log.Printf("[vsm-client] выбран живой канал #%s на CDN %s (сегментов для кэша: %d)", visit.Channel, c.browser.ActiveCDN(), len(visit.SegmentURLs))
 
 	c.mu.Lock()
 	c.curVisit = visit
@@ -320,8 +323,16 @@ func (c *Client) Start(parentCtx context.Context) error {
 	// Остальные слоты до cfg.PoolSize поднимаются лениво по реальной нагрузке (maybeScalePool).
 	slot, err := c.dialOneTunnel(initCtx, visit)
 	if err != nil {
-		cancel()
-		return fmt.Errorf("failed to open initial tunnel: %w", err)
+		// CDN мог умереть между заходом и dial — пробуем остальные CDN
+		// (каждый с обязательным EmulateVisit перед туннелем).
+		slot, visit, err = c.redialWithFailover(initCtx, err)
+		if err != nil {
+			cancel()
+			return fmt.Errorf("failed to open initial tunnel: %w", err)
+		}
+		c.mu.Lock()
+		c.curVisit = visit
+		c.mu.Unlock()
 	}
 
 	c.mu.Lock()
@@ -380,12 +391,69 @@ func (c *Client) getVisit() *camouflage.SessionContext {
 	return c.curVisit
 }
 
+// ensureVisitWithFailover выполняет EmulateVisit; при недоступности текущего CDN
+// переключается на следующий живой (если есть) и повторяет заход УЖЕ на новом CDN.
+// Анти-DPI: туннель не поднимается до натурального EmulateVisit на новом CDN.
+func (c *Client) ensureVisitWithFailover(ctx context.Context, reason string) (*camouflage.SessionContext, error) {
+	visit, err := c.browser.EmulateVisit(ctx)
+	if err == nil {
+		return visit, nil
+	}
+	for attempt := 1; attempt < c.browser.CDNTotal(); attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !c.browser.SwitchToNextCDN(reason) {
+			break
+		}
+		// Сброс кэшей предыдущего CDN: cachedIP/h2Unsupported сбрасывает движок,
+		// xhttpDisabled — транспортный слой клиента.
+		c.xhttpDisabled.Store(false)
+		log.Printf("[vsm-client] CDN недоступен (%v) — переключение на %s, эмулируем заход", err, c.browser.ActiveCDN())
+		visit, err = c.browser.EmulateVisit(ctx)
+		if err == nil {
+			return visit, nil
+		}
+	}
+	return nil, err
+}
+
+// redialWithFailover — повторное поднятие туннеля со сменой CDN: каждый новый CDN
+// проходит полный стелс-цикл (EmulateVisit → туннель), голых POST/GET на новом
+// домене нет. Возвращает слот и обновлённый visit нового CDN.
+func (c *Client) redialWithFailover(ctx context.Context, firstErr error) (*poolSlot, *camouflage.SessionContext, error) {
+	err := firstErr
+	for attempt := 1; attempt < c.browser.CDNTotal(); attempt++ {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if !c.browser.SwitchToNextCDN(err.Error()) {
+			break
+		}
+		c.xhttpDisabled.Store(false)
+		log.Printf("[vsm-client] туннель не поднялся (%v) — переключение на %s, эмулируем заход", err, c.browser.ActiveCDN())
+		visit, verr := c.browser.EmulateVisit(ctx)
+		if verr != nil {
+			err = verr
+			continue
+		}
+		slot, derr := c.dialOneTunnel(ctx, visit)
+		if derr != nil {
+			err = derr
+			continue
+		}
+		return slot, visit, nil
+	}
+	return nil, nil, err
+}
+
 func (c *Client) maintainPool(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	rotAge := time.Duration(c.cfg.RotationMinutes) * time.Minute
 	nextVisitRefresh := time.Now().Add(15 * time.Minute)
+	probeTicks := 0
 
 	for {
 		select {
@@ -393,15 +461,16 @@ func (c *Client) maintainPool(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-
+		probeTicks++
 		if time.Now().After(nextVisitRefresh) {
 			nextVisitRefresh = time.Now().Add(time.Duration(12+int(time.Now().Unix()%10)) * time.Minute)
 			rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			if v, err := c.browser.EmulateVisit(rCtx); err == nil {
+			// Фоновый заход тоже умеет уходить на резервный CDN (EmulateVisit на новом обязателен).
+			if v, err := c.ensureVisitWithFailover(rCtx, "visit refresh failed"); err == nil {
 				c.mu.Lock()
 				c.curVisit = v
 				c.mu.Unlock()
-				log.Printf("[vsm-client] фоновый переход на канал #%s", v.Channel)
+				log.Printf("[vsm-client] фоновый переход на канал #%s (CDN %s)", v.Channel, c.browser.ActiveCDN())
 			}
 			cancel()
 		}
@@ -426,12 +495,69 @@ func (c *Client) maintainPool(ctx context.Context) {
 			healthy = append(healthy, s)
 		}
 
+		// Idle-проба здоровья активного CDN: живой TCP-конн слота не гарантирует,
+		// что CDN ещё жив (закрытый листенер, блокировка ТСПУ, отказ 5xx).
+		// Раз в ~20 c — лёгкий decoy GET / как фоновое обновление страницы; при
+		// неудаче сразу перестраиваем пул на резервном CDN (с EmulateVisit).
+		if len(healthy) > 0 && !c.closed.Load() && probeTicks%4 == 0 {
+			pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
+			perr := c.browser.ProbeHealth(pCtx)
+			pCancel()
+			if perr != nil {
+				log.Printf("[vsm-client] проба CDN не прошла (%v) — перестраиваем пул на резервном", perr)
+				nCtx, nCancel := context.WithTimeout(ctx, 25*time.Second)
+				slot, visit, ferr := c.redialWithFailover(nCtx, perr)
+				if ferr == nil {
+					// Все старые слоты принадлежат умершему CDN — гасим их
+					// (текущие потоки получат EOF и будут перенесены наверх).
+					for _, s := range healthy {
+						_ = s.sess.Close()
+					}
+					healthy = []*poolSlot{slot}
+					needSave = true
+					c.dialFailStreak.Store(0)
+					c.mu.Lock()
+					c.curVisit = visit
+					c.mu.Unlock()
+				}
+				nCancel()
+			}
+		}
+
 		// В простое поддерживаем минимум 1 живой слот (без веера из 4 WSS), а дополнительные слоты
 		// поднимаются лениво через maybeScalePool при реальной многопоточной нагрузке.
 		var newlyDialed []*poolSlot
-		if len(healthy) < 1 && visit != nil && !c.closed.Load() {
+		if len(healthy) < 1 && !c.closed.Load() {
 			dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			slot, err := c.dialOneTunnel(dCtx, visit)
+			var err error
+			if visit == nil {
+				// visit потерян (неудачный refresh) — восстанавливаем через failover.
+				visit, err = c.ensureVisitWithFailover(dCtx, "lost visit")
+				if err == nil {
+					c.mu.Lock()
+					c.curVisit = visit
+					c.mu.Unlock()
+				}
+			}
+			var slot *poolSlot
+			if err == nil {
+				slot, err = c.dialOneTunnel(dCtx, visit)
+			}
+			if err != nil {
+				// Одиночный сбой может быть транзиентным — переключаемся на другой CDN
+				// только после серии (смерть CDN, блокировка ТСПУ, 502/504).
+				if c.dialFailStreak.Add(1) >= 2 {
+					slot, visit, err = c.redialWithFailover(dCtx, err)
+					if err == nil {
+						c.dialFailStreak.Store(0)
+						c.mu.Lock()
+						c.curVisit = visit
+						c.mu.Unlock()
+					}
+				}
+			} else {
+				c.dialFailStreak.Store(0)
+			}
 			cancel()
 			if err == nil {
 				healthy = append(healthy, slot)
@@ -443,7 +569,9 @@ func (c *Client) maintainPool(ctx context.Context) {
 		if needSave {
 			c.mu.Lock()
 			if !c.closed.Load() {
-				c.slots = healthy
+				// Сливаем со слотами, добавленными maybeScalePool во время обхода —
+				// иначе конкурентно добавленный слот теряется вместе с туннелем (утечка конна).
+				c.slots = mergeLiveSlots(healthy, c.slots)
 				c.mu.Unlock()
 			} else {
 				c.mu.Unlock()
@@ -453,6 +581,27 @@ func (c *Client) maintainPool(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// mergeLiveSlots добавляет к dst живые слоты из extra, которых там ещё нет.
+func mergeLiveSlots(dst, extra []*poolSlot) []*poolSlot {
+	merged := dst
+	for _, s := range extra {
+		if s.sess.IsClosed() {
+			continue
+		}
+		found := false
+		for _, d := range merged {
+			if d == s {
+				found = true
+				break
+			}
+		}
+		if !found {
+			merged = append(merged, s)
+		}
+	}
+	return merged
 }
 
 type countingConn struct {

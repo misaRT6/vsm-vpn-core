@@ -61,6 +61,9 @@ type packetClientConn struct {
 	downReorder *proto.ReorderBuffer
 	downOut     <-chan []byte
 
+	rotMin time.Duration // минимальный интервал ротации downlink-GET
+	rotMax time.Duration // максимальный интервал ротации downlink-GET
+
 	curCancelMu sync.Mutex
 	curCancel   context.CancelFunc // отмена текущего GET (forceCutDownlink)
 
@@ -94,8 +97,13 @@ type packetTransport interface {
 }
 
 // newPacketClientConn конструирует клиентский виртуальный конн packet-up.
-func newPacketClientConn(tr packetTransport, sess *camouflage.SessionContext, keys *proto.SessionKeys, sid [proto.PacketSIDLen]byte, runCtx context.Context) *packetClientConn {
+// rotMin/rotMax — границы случайного интервала ротации downlink-GET (анти-DPI:
+// клиент сам закрывает GET до таймаутов CDN; 0 = 45–55 c по умолчанию).
+func newPacketClientConn(tr packetTransport, sess *camouflage.SessionContext, keys *proto.SessionKeys, sid [proto.PacketSIDLen]byte, runCtx context.Context, rotMin, rotMax time.Duration) *packetClientConn {
 	sidHex := hex.EncodeToString(sid[:])
+	if rotMin <= 0 {
+		rotMin, rotMax = 45*time.Second, 55*time.Second
+	}
 	cc := &packetClientConn{
 		sid:         sid,
 		sidHex:      sidHex,
@@ -103,12 +111,32 @@ func newPacketClientConn(tr packetTransport, sess *camouflage.SessionContext, ke
 		tr:          tr,
 		keys:        keys,
 		runCtx:      runCtx,
+		rotMin:      rotMin,
+		rotMax:      rotMax,
 		downReorder: proto.NewReorderBuffer(0, proto.MaxReorderWindow, packetClientStallTimeout, 512),
 		upQueue:     make(chan []byte, 64),
 		closeCh:     make(chan struct{}),
 	}
 	cc.downOut = cc.downReorder.Out()
 	return cc
+}
+
+// packetDownlinkRotation — интервал ротации downlink-GET под конфиг CDN:
+// случайный в [45, PacketDownlinkMaxSec] сек (по умолчанию 45–55 под 60s
+// origin timeout Яндекс CDN / CDNvideo / cdnnow!, до 90 под Cloudflare).
+func (c *Client) packetDownlinkRotation() (min, max time.Duration) {
+	maxSec := int64(c.cfg.Camouflage.PacketDownlinkMaxSec)
+	if maxSec <= 0 {
+		maxSec = 55
+	}
+	if maxSec > 90 {
+		maxSec = 90
+	}
+	minSec := int64(45)
+	if maxSec < minSec {
+		minSec = maxSec
+	}
+	return time.Duration(minSec) * time.Second, time.Duration(maxSec) * time.Second
 }
 
 // dialPacketUpTunnel выполняет handshake (seq=0 POST) и возвращает слот yamux-пула.
@@ -131,7 +159,8 @@ func (c *Client) dialPacketUpTunnel(ctx context.Context, visit *camouflage.Sessi
 		runCtx = context.Background()
 	}
 
-	cc := newPacketClientConn(c.browser, visit, keys, sid, runCtx)
+	rotMin, rotMax := c.packetDownlinkRotation()
+	cc := newPacketClientConn(c.browser, visit, keys, sid, runCtx, rotMin, rotMax)
 
 	// Handshake: seq=0 POST несёт сырой BuildClientHandshake-пакет (как в stream-one):
 	// сервер прогоняет его через VerifyClientHandshake + NonceCache напрямую.
@@ -400,11 +429,25 @@ func (cc *packetClientConn) sendChunkWithRetry(seq uint64, chunk []byte) {
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	// Чанк не доставлен — туннель деградировал; yamux-потоки получат обрыв
-	// через reorder-стойл и переподнимутся на новых слотах пула.
+	// Чанк не доставлен после всех ретраев — туннель деградировал (CDN умер,
+	// соединение разорвано, блокировка ТСПУ). Гасим конн: yamux-потоки получают
+	// EOF мгновенно, пул перестраивается — при сериях сбоев дайла на следующем
+	// живом CDN (с EmulateVisit). Раньше здесь конн не закрывался — потоки
+	// зависали, а пул считал слот здоровым.
+	cc.Close()
+}
+
+// rotLifetime — случайный срок жизни текущего GET в [rotMin, rotMax].
+func (cc *packetClientConn) rotLifetime() time.Duration {
+	if cc.rotMax <= cc.rotMin {
+		return cc.rotMin
+	}
+	return cc.rotMin + time.Duration(packetRandInt(0, int((cc.rotMax-cc.rotMin)/time.Second)))*time.Second
 }
 
 // runDownlinkLoop бесконечно открывает GET с offset (Zero-Drop Session Resumption).
+// Каждый GET живёт ограниченное случайное время (rotMin–rotMax, по умолчанию 45–55 c):
+// клиент ротирует GET сам, до принудительных таймаутов CDN — натурально для HLS-плеера.
 func (cc *packetClientConn) runDownlinkLoop(ctx context.Context) {
 	defer cc.downReorder.Close()
 
@@ -414,13 +457,16 @@ func (cc *packetClientConn) runDownlinkLoop(ctx context.Context) {
 			return
 		}
 		token := proto.PacketGETToken(cc.keys.S2C, cc.sid, offset)
-		getCtx, cancel := context.WithCancel(ctx)
+		getBase, cancelBase := context.WithCancel(ctx)
 		cc.curCancelMu.Lock()
-		cc.curCancel = cancel
+		cc.curCancel = cancelBase
 		cc.curCancelMu.Unlock()
-		resp, err := cc.tr.PacketGET(getCtx, cc.sess, cc.sidHex, offset, token)
+		// ВАЖНО: контекст отменяется ТОЛЬКО после полного чтения тела — отмена
+		// ctx запроса в HTTP/2 рвёт stream (RST) и убивает чтение кадров.
+		getStarted := time.Now()
+		resp, err := cc.tr.PacketGET(getBase, cc.sess, cc.sidHex, offset, token)
 		if err != nil {
-			cancel()
+			cancelBase()
 			// Обрыв GET (Cloudflare-таймаут, смена сети Wi-Fi ↔ 4G) — повторяем
 			// с тем же sid и offset. yamux-сессию это не затрагивает.
 			select {
@@ -433,21 +479,46 @@ func (cc *packetClientConn) runDownlinkLoop(ctx context.Context) {
 			continue
 		}
 
-		// Читаем кадры до конца стрима (сервер закроет через 75–90 c).
+		// Читаем кадры до конца стрима (сервер закрывает через 45–90 c или клиент ротирует сам).
+		frames := 0
 		for {
 			seq, data, rerr := proto.ReadPacketDownlinkFrame(resp.Body, cc.keys.S2C)
 			if rerr != nil {
 				break
 			}
+			frames++
 			cc.ackCounter.Store(seq + 1)
 			cc.downReorder.Push(seq, data)
 		}
 		_ = resp.Body.Close()
-		cancel()
+		cancelBase()
+		// GET кончился мгновенно и без единого кадра — сервер ответил нам
+		// полным ответом (заголовки пришли), но без кадров: кольцо закрыто
+		// (квота/kick/reaper), sid выброшен из реестра или ответ — decoy.
+		// Живой held-GET так не кончается никогда (его срок ≥ rotMin).
+		// Гасим клиентский конн: yamux получает EOF, потоки обрываются мгновенно,
+		// пул поднимет сессию заново (на этом же или другом CDN).
+		// Сетевой обрыв, наоборот, НЕ даёт полного ответа: Do() вернёт ошибку
+		// или кадры оборвутся посреди потока — это ветка retry ниже.
+		if frames == 0 && time.Since(getStarted) < cc.earlyGetThreshold() {
+			cc.Close()
+			return
+		}
 		// Новый GET продолжит с последнего непрерывно полученного кадра —
 		// ни один байт не теряется (Zero-Drop).
 		offset = cc.downReorder.Next()
 	}
+}
+
+// earlyGetThreshold — порог «GET умер раньше естественной ротации».
+// Живой сервер держит GET не меньше rotMin; всё, что кончилось заметно раньше
+// и без кадров, означает смерть сессии на сервере.
+func (cc *packetClientConn) earlyGetThreshold() time.Duration {
+	t := cc.rotMin - 2*time.Second
+	if t > 10*time.Second || t <= 0 {
+		t = 10 * time.Second
+	}
+	return t
 }
 
 // forceCutDownlink принудительно рвёт текущий downlink-GET (имитация Cloudflare-cut

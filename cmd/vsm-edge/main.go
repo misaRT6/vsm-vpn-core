@@ -29,6 +29,10 @@ func runKeygen(args []string) {
 	userName := fs.String("user", "main", "Initial username label")
 	panelAddr := fs.String("panel-addr", "127.0.0.1:2053", "Web management panel listen address")
 	panelPass := fs.String("panel-pass", "", "Initial panel admin password (empty = auto-generate random)")
+	transport := fs.String("transport", "xhttp", "Client transport: xhttp | ws")
+	xhttpMode := fs.String("xhttp-mode", "packet-up", "XHTTP mode: packet-up (Yandex CDN/CDNvideo/TurboFlair/cdnnow!/CF) | stream-one")
+	fallbackCDNs := fs.String("fallback-cdns", "", "Comma-separated fallback CDN base URLs (Multi-CDN failover), e.g. https://cdn1.example.ru,https://cdn2.example.com")
+	packetDownlinkMaxSec := fs.Int("packet-downlink-max-sec", 55, "Max downlink-GET rotation interval in seconds (45-90; 55 default, 90 for Cloudflare)")
 	_ = fs.Parse(args)
 
 	rawPass := strings.TrimSpace(*panelPass)
@@ -56,6 +60,14 @@ func runKeygen(args []string) {
 	pubHost := strings.TrimPrefix(strings.TrimPrefix(strings.TrimRight(*domain, "/"), "https://"), "http://")
 	subToken := panel.GenerateRandomHex(16)
 
+	var fallbackList []string
+	for _, f := range strings.Split(*fallbackCDNs, ",") {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			fallbackList = append(fallbackList, f)
+		}
+	}
+
 	srvCfg := vsm.ServerConfig{
 		ListenAddr:      "0.0.0.0:8443",
 		PublicDomain:    pubHost,
@@ -71,6 +83,7 @@ func runKeygen(args []string) {
 			YamuxWindowMB:        16,
 			HandshakeTimeoutSec:  15,
 			UDPSessionTimeoutSec: 90,
+			PacketDownlinkMaxSec: *packetDownlinkMaxSec,
 		},
 		Camouflage: camouflage.SiteProfile{
 			Mode:              "auto",
@@ -81,6 +94,23 @@ func runKeygen(args []string) {
 			MaxAssetsPerPage:  3,
 			LandingPages: []camouflage.VisitPage{
 				{Path: "/", Weight: 1, DelayMinMs: 120, DelayMaxMs: 420, FetchAssets: true},
+			},
+		},
+		// Дефолты профиля клиента: транспорт, режим XHTTP и Multi-CDN резервы
+		// попадают в vsm:// ссылки, /sub/<token> и экспорт client.json.
+		ClientDefaults: vsm.ClientProfileDefaults{
+			UTLSFingerprint:  "chrome",
+			PoolSize:         6,
+			RotationMinutes:  45,
+			DoHServer:        "https://1.1.1.1/dns-query",
+			Transport:        *transport,
+			XHTTPMode:        *xhttpMode,
+			FallbackBaseURLs: fallbackList,
+			TLSFragment: camouflage.TLSFragConfig{
+				Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 1, IntervalMaxMs: 3,
+			},
+			EcoCache: camouflage.EcoCacheConfig{
+				Enabled: true, MinIntervalSec: 35, MaxIntervalSec: 95, MaxRatioPct: 3.0,
 			},
 		},
 		Panel: vsm.PanelSettings{
@@ -108,13 +138,17 @@ func runKeygen(args []string) {
 		ServerPubHex:    pubHex,
 		UserPSKHex:      pskHex,
 		RotationMinutes: 45,
+		Transport:       *transport,
+		XHTTPMode:       *xhttpMode,
 		Camouflage: camouflage.Config{
-			BaseURL:             strings.TrimRight(*domain, "/"),
-			DoHServer:           "https://1.1.1.1/dns-query",
-			HandshakeTimeoutSec: 35,
-			UserAgent:           camouflage.DefaultUA,
-			UTLSFingerprint:     "chrome",
-			FallbackChannels:    []string{"general", "news", "docs"},
+			BaseURL:              strings.TrimRight(*domain, "/"),
+			FallbackBaseURLs:     fallbackList,
+			PacketDownlinkMaxSec: *packetDownlinkMaxSec,
+			DoHServer:            "https://1.1.1.1/dns-query",
+			HandshakeTimeoutSec:  35,
+			UserAgent:            camouflage.DefaultUA,
+			UTLSFingerprint:      "chrome",
+			FallbackChannels:     []string{"general", "news", "docs"},
 			TLSFragment: camouflage.TLSFragConfig{
 				Enabled:       true,
 				LengthMin:     120,

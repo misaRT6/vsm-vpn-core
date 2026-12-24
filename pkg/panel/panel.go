@@ -384,6 +384,17 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	q := url.Values{}
 	q.Set("pub", cfg.ServerPubHex)
 	q.Set("sni", sniHost)
+	cd := cfg.ClientDefaults
+	// Транспорт и режим XHTTP — параметры Multi-CDN развёртывания.
+	if tr := strings.TrimSpace(cd.Transport); tr != "" {
+		q.Set("transport", tr)
+	}
+	if xm := strings.TrimSpace(cd.XHTTPMode); xm != "" {
+		q.Set("xhttpMode", xm)
+	}
+	if len(cd.FallbackBaseURLs) > 0 {
+		q.Set("cdn", strings.Join(cd.FallbackBaseURLs, ","))
+	}
 	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
 		q.Set("wsPath", cfg.WSPathPrefix)
 	}
@@ -452,19 +463,33 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		ServerPubHex:    cfg.ServerPubHex,
 		UserPSKHex:      u.PSKHex,
 		RotationMinutes: rotMin,
+		Transport:       defaultStr(cd.Transport, "xhttp"),
+		XHTTPMode:       defaultStr(cd.XHTTPMode, "stream-one"),
 		Camouflage: camouflage.Config{
-			BaseURL:             baseURL,
-			EdgeIP:              cd.EdgeIP,
-			DoHServer:           doh,
-			HandshakeTimeoutSec: 35,
-			UserAgent:           camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint),
-			UTLSFingerprint:     defaultStr(cd.UTLSFingerprint, "chrome"),
-			FallbackChannels:    []string{"general", "live", "news"},
-			TLSFragment:         frag,
-			EcoCache:            eco,
-			Profile:             prof,
+			BaseURL:              baseURL,
+			FallbackBaseURLs:     cd.FallbackBaseURLs,
+			PacketDownlinkMaxSec: packetDownlinkMaxSecFor(cd.XHTTPMode),
+			EdgeIP:               cd.EdgeIP,
+			DoHServer:            doh,
+			HandshakeTimeoutSec:  35,
+			UserAgent:            camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint),
+			UTLSFingerprint:      defaultStr(cd.UTLSFingerprint, "chrome"),
+			FallbackChannels:     []string{"general", "live", "news"},
+			TLSFragment:          frag,
+			EcoCache:             eco,
+			Profile:              prof,
 		},
 	}
+}
+
+// packetDownlinkMaxSecFor — рекомендуемый интервал ротации GET под выбранный режим:
+// packet-up по умолчанию доходит до 55 c (под 60s origin timeout РФ CDN);
+// точная подстройка под Cloudflare (90 c) делается вручную в профиле.
+func packetDownlinkMaxSecFor(xhttpMode string) int {
+	if strings.EqualFold(strings.TrimSpace(xhttpMode), "packet-up") {
+		return 55
+	}
+	return 0
 }
 
 func (p *Panel) handleUsers(w http.ResponseWriter, r *http.Request) {

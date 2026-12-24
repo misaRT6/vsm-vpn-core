@@ -93,17 +93,25 @@ type SiteProfile struct {
 }
 
 type Config struct {
-	BaseURL             string         `json:"baseUrl"`
-	EdgeIP              string         `json:"edgeIp"`
-	DoHServer           string         `json:"dohServer"`
-	HandshakeTimeoutSec int            `json:"handshakeTimeoutSec"`
-	InsecureSkipVerify  bool           `json:"insecureSkipVerify"`
-	UserAgent           string         `json:"userAgent"`
-	UTLSFingerprint     string         `json:"utlsFingerprint,omitempty"` // chrome | firefox | safari | edge | ios | random
-	FallbackChannels    []string       `json:"fallbackChannels"`
-	TLSFragment         TLSFragConfig  `json:"tlsFragment"`
-	EcoCache            EcoCacheConfig `json:"ecoCache"`
-	Profile             SiteProfile    `json:"profile,omitempty"`
+	BaseURL string `json:"baseUrl"`
+	// FallbackBaseURLs — резервные CDN-домены (Multi-CDN). При падении/блокировке
+	// текущего CDN клиент переключается на первый живой из списка.
+	FallbackBaseURLs []string `json:"fallbackBaseUrls,omitempty"`
+	// PacketDownlinkMaxSec — верхняя граница интервала ротации downlink-GET
+	// packet-up (сек). Фактический интервал случаен в [45, max], по умолчанию
+	// 45–55 с под 60s origin timeout Яндекс CDN / CDNvideo / cdnnow!, до 90 с
+	// под Cloudflare. 0 = 55.
+	PacketDownlinkMaxSec int            `json:"packetDownlinkMaxSec,omitempty"`
+	EdgeIP               string         `json:"edgeIp"`
+	DoHServer            string         `json:"dohServer"`
+	HandshakeTimeoutSec  int            `json:"handshakeTimeoutSec"`
+	InsecureSkipVerify   bool           `json:"insecureSkipVerify"`
+	UserAgent            string         `json:"userAgent"`
+	UTLSFingerprint      string         `json:"utlsFingerprint,omitempty"` // chrome | firefox | safari | edge | ios | random
+	FallbackChannels     []string       `json:"fallbackChannels"`
+	TLSFragment          TLSFragConfig  `json:"tlsFragment"`
+	EcoCache             EcoCacheConfig `json:"ecoCache"`
+	Profile              SiteProfile    `json:"profile,omitempty"`
 }
 
 type SessionContext struct {
@@ -207,26 +215,204 @@ func (f *fragConn) Write(p []byte) (int, error) {
 	return written, nil
 }
 
+// cdnEndpoint — один CDN-эндпоинт (основной или резервный) со здоровьем:
+// счётчики ошибок, cooldown после серийных сбоев и скользящий RTT декоя.
+type cdnEndpoint struct {
+	base *url.URL
+
+	h2Unsupported atomic.Bool // сервер не анонсировал h2 (запоминаем на эндпоинт)
+	errCount      atomic.Int64
+	consecFails   atomic.Int64
+	okCount       atomic.Int64
+	cooldownUntil atomic.Int64 // unix sec
+	rttMicros     atomic.Int64 // EMA RTT декоя, мкс
+	lastOKAt      atomic.Int64 // unix sec последнего успешного ответа
+}
+
+// cooldownFor — нарастающая пауза для эндпоинта с серией сбоев (30с..10мин).
+func (ep *cdnEndpoint) cooldownFor() time.Duration {
+	n := ep.consecFails.Load()
+	if n <= 1 {
+		return 30 * time.Second
+	}
+	d := 30 * time.Second << uint(min64(int64(n-1), 5))
+	if d > 10*time.Minute {
+		d = 10 * time.Minute
+	}
+	return d
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// record — учим здоровье на результате запроса к декою: сетевая ошибка или 5xx —
+// сбой (плюс cooldown при серии), любой другой ответ (включая 4xx) — CDN жив.
+func (ep *cdnEndpoint) record(err error, code int, rtt time.Duration) {
+	took := rtt.Microseconds()
+	for {
+		cur := ep.rttMicros.Load()
+		newVal := cur
+		if cur == 0 {
+			newVal = took
+		} else {
+			newVal = (cur*3 + took) / 4
+		}
+		if ep.rttMicros.CompareAndSwap(cur, newVal) {
+			break
+		}
+	}
+	failed := err != nil || code >= 500
+	if failed {
+		ep.errCount.Add(1)
+		ep.consecFails.Add(1)
+		ep.cooldownUntil.Store(time.Now().Add(ep.cooldownFor()).Unix())
+		return
+	}
+	ep.okCount.Add(1)
+	ep.consecFails.Store(0)
+	ep.lastOKAt.Store(time.Now().Unix())
+}
+
+func (ep *cdnEndpoint) inCooldown(nowSec int64) bool {
+	return nowSec < ep.cooldownUntil.Load()
+}
+
+// available — кандидат на переключение: не в cooldown (или самый свежий из живых).
+func (ep *cdnEndpoint) available(nowSec int64) bool {
+	return !ep.inCooldown(nowSec)
+}
+
 type BrowserEngine struct {
-	cfg           Config
-	parsedBase    *url.URL
-	cachedIP      string
-	cachedIPAt    time.Time
-	ipMu          sync.RWMutex
-	httpClient    *http.Client
-	xhttpClient   *http.Client
-	dohClient     *http.Client
-	h2Unsupported atomic.Bool
-	rawDialFn     func(ctx context.Context, network, addr string) (net.Conn, error)
+	cfg Config
+
+	// Multi-CDN: endpoints[0] — основной baseURL, дальше fallbackBaseUrls.
+	// epMu защищает список и активный индекс; parsedBase убран — активный
+	// эндпоинт читается атомарно через base().
+	epMu      sync.RWMutex
+	endpoints []*cdnEndpoint
+	active    int
+
+	cachedIP    string
+	cachedIPAt  time.Time
+	ipMu        sync.RWMutex
+	httpClient  *http.Client
+	xhttpClient *http.Client
+	dohClient   *http.Client
+	rawDialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (e *BrowserEngine) SetRawDialer(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
 	e.rawDialFn = fn
 }
 
-// SupportsH2 сообщает, поддерживает ли целевой сервер HTTP/2 (ALPN h2).
+// SupportsH2 сообщает, поддерживает ли текущий CDN HTTP/2 (ALPN h2).
 func (e *BrowserEngine) SupportsH2() bool {
-	return e.parsedBase != nil && e.parsedBase.Scheme == "https" && !e.h2Unsupported.Load()
+	b := e.base()
+	return b != nil && b.Scheme == "https" && !e.h2Blocked()
+}
+
+// base возвращает URL активного CDN-эндпоинта (потокобезопасно).
+func (e *BrowserEngine) base() *url.URL {
+	e.epMu.RLock()
+	defer e.epMu.RUnlock()
+	if len(e.endpoints) == 0 {
+		return nil
+	}
+	return e.endpoints[e.active].base
+}
+
+// activeEndpoint возвращает активный эндпоинт (без блокировки — вызывать только
+// из методов, уже держащих epMu, либо для приблизительной телеметрии).
+func (e *BrowserEngine) activeEndpoint() *cdnEndpoint {
+	e.epMu.RLock()
+	defer e.epMu.RUnlock()
+	if len(e.endpoints) == 0 {
+		return nil
+	}
+	return e.endpoints[e.active]
+}
+
+// h2Blocked сообщает, помечен ли активный CDN как не-HTTP/2.
+func (e *BrowserEngine) h2Blocked() bool {
+	ep := e.activeEndpoint()
+	return ep == nil || ep.h2Unsupported.Load()
+}
+
+func (e *BrowserEngine) markH2Unsupported() {
+	if ep := e.activeEndpoint(); ep != nil {
+		ep.h2Unsupported.Store(true)
+	}
+}
+
+// ActiveCDN — базовый URL активного CDN (телеметрия, логи, тесты).
+func (e *BrowserEngine) ActiveCDN() string {
+	if b := e.base(); b != nil {
+		return b.String()
+	}
+	return ""
+}
+
+// CDNTotal — общее число CDN-эндпоинтов (основной + резервные).
+func (e *BrowserEngine) CDNTotal() int {
+	e.epMu.RLock()
+	defer e.epMu.RUnlock()
+	return len(e.endpoints)
+}
+
+// SwitchToNextCDN переводит движок на следующий живой CDN (round-robin по
+// списку, пропуская эндпоинты в cooldown). При переключении сбрасываются
+// кэш IP и прочие кэши активного CDN. Возвращает false, если живых
+// альтернатив нет (одиночный CDN или все в cooldown).
+func (e *BrowserEngine) SwitchToNextCDN(reason string) bool {
+	e.epMu.Lock()
+	defer e.epMu.Unlock()
+	n := len(e.endpoints)
+	if n <= 1 {
+		return false
+	}
+	nowSec := time.Now().Unix()
+	for i := 1; i < n; i++ {
+		idx := (e.active + i) % n
+		if !e.endpoints[idx].available(nowSec) {
+			continue
+		}
+		e.activate(idx)
+		return true
+	}
+	// Все в cooldown — идём на следующий по порядку; очередной успех снимет серию сбоев.
+	e.activate((e.active + 1) % n)
+	return true
+}
+
+// activate переключает активный эндпоинт и сбрасывает кэши, привязанные к старому CDN.
+// Вызывается только под epMu (из SwitchToNextCDN).
+func (e *BrowserEngine) activate(idx int) {
+	e.active = idx
+	// cachedIP принадлежал старому CDN — на новом недействителен.
+	e.ipMu.Lock()
+	e.cachedIP = ""
+	e.cachedIPAt = time.Time{}
+	e.ipMu.Unlock()
+}
+
+// reportCDNHealth — учёт результата запроса к декою на активном CDN.
+func (e *BrowserEngine) reportCDNHealth(err error, code int, rtt time.Duration) {
+	ep := e.activeEndpoint()
+	if ep != nil {
+		ep.record(err, code, rtt)
+	}
+}
+
+// ProbeHealth — лёгкая проба здоровья активного CDN: одиночный decoy GET /
+// (эквивалент фонового обновления страницы браузером). Результат учитывается
+// в здоровье эндпоинта тем же механизмом, что и обычные запросы.
+func (e *BrowserEngine) ProbeHealth(ctx context.Context) error {
+	_, _, err := e.doBrowserGET(ctx, "/", "")
+	return err
 }
 
 var errFallbackH1 = errors.New("server negotiated http/1.1")
@@ -273,13 +459,14 @@ func (a *fhttp2Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type utlsRoundTripper struct {
-	h2            http.RoundTripper
-	h1            *http.Transport
-	h2Unsupported *atomic.Bool
+	h2                http.RoundTripper
+	h1                *http.Transport
+	h2Unsupported     func() bool
+	markH2Unsupported func()
 }
 
 func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Scheme == "https" && (rt.h2Unsupported == nil || !rt.h2Unsupported.Load()) {
+	if req.URL.Scheme == "https" && (rt.h2Unsupported == nil || !rt.h2Unsupported()) {
 		resp, err := rt.h2.RoundTrip(req)
 		if err == nil {
 			return resp, nil
@@ -288,8 +475,8 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, err
 		}
 		// Запоминаем, что сервер не анонсирует h2 — все последующие запросы сразу идут по HTTP/1.1 keep-alive.
-		if rt.h2Unsupported != nil {
-			rt.h2Unsupported.Store(true)
+		if rt.markH2Unsupported != nil {
+			rt.markH2Unsupported()
 		}
 		// Для streaming-тела (io.Pipe) нельзя повторять запрос на h1 после закрытия тела в h2.
 		if req.Body != nil && req.GetBody == nil {
@@ -303,10 +490,6 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("baseUrl is required")
 	}
-	u, err := url.Parse(strings.TrimRight(cfg.BaseURL, "/"))
-	if err != nil {
-		return nil, err
-	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = DefaultUAForFingerprint(cfg.UTLSFingerprint)
 	}
@@ -318,8 +501,28 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	}
 
 	eng := &BrowserEngine{
-		cfg:        cfg,
-		parsedBase: u,
+		cfg: cfg,
+	}
+	// Пул CDN-эндпоинтов: основной baseURL + резервные fallbackBaseUrls
+	// (дубликаты и пустые строки отбрасываются).
+	seen := map[string]bool{}
+	for _, raw := range append([]string{cfg.BaseURL}, cfg.FallbackBaseURLs...) {
+		raw = strings.TrimSpace(strings.TrimRight(raw, "/"))
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("invalid cdn base url %q: %w", raw, err)
+		}
+		if seen[u.String()] {
+			continue
+		}
+		seen[u.String()] = true
+		eng.endpoints = append(eng.endpoints, &cdnEndpoint{base: u})
+	}
+	if len(eng.endpoints) == 0 {
+		return nil, errors.New("baseUrl is required")
 	}
 
 	rawH2Tr := &fhttp2.Transport{
@@ -369,7 +572,7 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
-				host = eng.parsedBase.Hostname()
+				host = eng.base().Hostname()
 			}
 			return eng.dialUTLS(ctx, host, addr, []string{"http/1.1"})
 		},
@@ -377,9 +580,12 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 
 	jar, _ := cookiejar.New(nil)
 	eng.httpClient = &http.Client{
-		Transport: &utlsRoundTripper{h2: h2Tr, h1: h1Tr, h2Unsupported: &eng.h2Unsupported},
-		Jar:       jar,
-		Timeout:   time.Duration(cfg.HandshakeTimeoutSec) * time.Second,
+		Transport: &utlsRoundTripper{h2: h2Tr, h1: h1Tr,
+			h2Unsupported:     eng.h2Blocked,
+			markH2Unsupported: eng.markH2Unsupported,
+		},
+		Jar:     jar,
+		Timeout: time.Duration(cfg.HandshakeTimeoutSec) * time.Second,
 	}
 	// XHTTP-клиент работает строго поверх h2Tr без общего Timeout и делит CookieJar с браузером-приманкой.
 	eng.xhttpClient = &http.Client{
@@ -406,10 +612,10 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 }
 
 func (e *BrowserEngine) targetPort() string {
-	if p := e.parsedBase.Port(); p != "" {
+	if p := e.base().Port(); p != "" {
 		return p
 	}
-	if e.parsedBase.Scheme == "https" || e.parsedBase.Scheme == "wss" {
+	if e.base().Scheme == "https" || e.base().Scheme == "wss" {
 		return "443"
 	}
 	return "80"
@@ -479,7 +685,7 @@ func (e *BrowserEngine) queryDoH(ctx context.Context, domain string) string {
 func (e *BrowserEngine) dialRawTCP(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = e.parsedBase.Hostname()
+		host = e.base().Hostname()
 		port = e.targetPort()
 	}
 	targetIP := e.resolveHostIP(ctx, host)
@@ -569,7 +775,7 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 func (e *BrowserEngine) dialHTTPS(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = e.parsedBase.Hostname()
+		host = e.base().Hostname()
 	}
 	return e.dialUTLS(ctx, host, addr, []string{"h2", "http/1.1"})
 }
@@ -578,7 +784,7 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	fullURL := e.parsedBase.String() + path
+	fullURL := e.base().String() + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return nil, 0, err
@@ -607,13 +813,26 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, 0, err
+	resp, derr := e.doDecoy(req)
+	if derr != nil {
+		return nil, 0, derr
 	}
 	defer resp.Body.Close()
 	body, err := readDecodedBody(resp, 4*1024*1024)
 	return body, resp.StatusCode, err
+}
+
+// doDecoy выполняет запрос к декою и обновляет здоровье активного CDN:
+// сетевая ошибка или 5xx — сбой, любой ответ — CDN доступен.
+func (e *BrowserEngine) doDecoy(req *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		e.reportCDNHealth(err, 0, time.Since(start))
+		return nil, err
+	}
+	e.reportCDNHealth(nil, resp.StatusCode, time.Since(start))
+	return resp, nil
 }
 
 func readDecodedBody(resp *http.Response, limit int64) ([]byte, error) {
@@ -636,7 +855,7 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	fullURL := e.parsedBase.String() + path
+	fullURL := e.base().String() + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return nil, 0, err
@@ -669,9 +888,9 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, 0, err
+	resp, derr := e.doDecoy(req)
+	if derr != nil {
+		return nil, 0, derr
 	}
 	defer resp.Body.Close()
 	body, err := readDecodedBody(resp, 4*1024*1024)
@@ -747,7 +966,7 @@ func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, erro
 }
 
 func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext, error) {
-	base := e.parsedBase.String()
+	base := e.base().String()
 	prof := e.cfg.Profile
 	maxAssets := prof.MaxAssetsPerPage
 	if maxAssets <= 0 {
@@ -771,7 +990,7 @@ func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext,
 		Referer:      base + chosen.Path,
 	}
 
-	_, discoveredAssets := ExtractSiteLinks(string(body), e.parsedBase)
+	_, discoveredAssets := ExtractSiteLinks(string(body), e.base())
 	allAssets := append([]string{}, prof.AssetPaths...)
 	allAssets = append(allAssets, discoveredAssets...)
 	sess.SegmentURLs = allAssets
@@ -805,7 +1024,7 @@ func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext,
 }
 
 func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, error) {
-	base := e.parsedBase.String()
+	base := e.base().String()
 	prof := e.cfg.Profile
 	maxLinks := prof.MaxAutoLinks
 	if maxLinks <= 0 {
@@ -829,7 +1048,7 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 		return nil, fmt.Errorf("decoy site unreachable on %s: %w", startPath, err)
 	}
 
-	pages, assets := ExtractSiteLinks(string(body), e.parsedBase)
+	pages, assets := ExtractSiteLinks(string(body), e.base())
 	referer := base + startPath
 
 	// Загружаем несколько реальных CSS/JS/IMG с главной с естественным разбросом браузера
@@ -857,7 +1076,7 @@ func (e *BrowserEngine) emulateAutoSite(ctx context.Context) (*SessionContext, e
 		if pErr == nil {
 			lastPage = next.Path
 			referer = base + next.Path
-			_, moreAssets := ExtractSiteLinks(string(pBody), e.parsedBase)
+			_, moreAssets := ExtractSiteLinks(string(pBody), e.base())
 			assets = append(assets, moreAssets...)
 			if len(moreAssets) > 0 {
 				SleepJitter(ctx, 45, 160)
@@ -897,7 +1116,7 @@ func shuffleStrings(items []string) {
 }
 
 func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionContext, error) {
-	base := e.parsedBase.String()
+	base := e.base().String()
 	sess := &SessionContext{
 		Channel:      e.cfg.FallbackChannels[randRange(0, len(e.cfg.FallbackChannels)-1)],
 		ServerTimeMs: time.Now().UnixMilli(),
@@ -1027,7 +1246,7 @@ func (e *BrowserEngine) emulateStreamingSite(ctx context.Context) (*SessionConte
 // DialWSS открывает WebSocket к /live/chat/<channel> с uTLS Chrome и строго браузерными заголовками (0 кастомных X-*).
 func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*websocket.Conn, error) {
 	scheme := "wss"
-	if e.parsedBase.Scheme == "http" {
+	if e.base().Scheme == "http" {
 		scheme = "ws"
 	}
 	wsPath := strings.TrimSpace(e.cfg.Profile.WSPath)
@@ -1044,7 +1263,7 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 			wsPath = "/" + wsPath
 		}
 	}
-	wsURL := fmt.Sprintf("%s://%s%s", scheme, e.parsedBase.Host, wsPath)
+	wsURL := fmt.Sprintf("%s://%s%s", scheme, e.base().Host, wsPath)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 20 * time.Second,
@@ -1057,7 +1276,7 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 		NetDialTLSContext: func(c context.Context, network, addr string) (net.Conn, error) {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
-				host = e.parsedBase.Hostname()
+				host = e.base().Hostname()
 			}
 			// Chrome WebSocket Upgrade всегда использует ALPN http/1.1 поверх TLS
 			return e.dialUTLS(c, host, addr, []string{"http/1.1"})
@@ -1066,7 +1285,7 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 
 	hdr := http.Header{}
 	hdr.Set("User-Agent", e.cfg.UserAgent)
-	hdr.Set("Origin", e.parsedBase.String())
+	hdr.Set("Origin", e.base().String())
 	hdr.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Pragma", "no-cache")
@@ -1084,7 +1303,7 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 // DialXHTTP открывает двунаправленный HTTP/2 XHTTP-поток на путь видео-сегмента
 // (/live/hls/stream/{channel}/chunk-{seq}.ts) поверх того же Chrome uTLS HTTP/2 соединения.
 func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, body io.Reader) (*http.Response, error) {
-	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+	if e.base().Scheme != "https" || e.h2Blocked() {
 		return nil, errFallbackH1
 	}
 	xPath := strings.TrimSpace(e.cfg.Profile.XHTTPPath)
@@ -1103,18 +1322,18 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 			xPath = "/" + xPath
 		}
 	}
-	targetURL := e.parsedBase.String() + xPath
+	targetURL := e.base().String() + xPath
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.parsedBase.String())
+	req.Header.Set("Origin", e.base().String())
 	if sess != nil && sess.Referer != "" {
 		req.Header.Set("Referer", sess.Referer)
 	} else {
-		req.Header.Set("Referer", e.parsedBase.String()+"/")
+		req.Header.Set("Referer", e.base().String()+"/")
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "*/*")
@@ -1138,7 +1357,7 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 	resp, err := e.xhttpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errFallbackH1) {
-			e.h2Unsupported.Store(true)
+			e.markH2Unsupported()
 		}
 		return nil, err
 	}
@@ -1153,7 +1372,7 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 // с телом wire (уже зашифрованным). Серию независимых POST буферизирующие CDN
 // обрабатывают как обычную загрузку видео-сегментов.
 func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, sidHex string, seq uint64, ack uint64, wire []byte) error {
-	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+	if e.base().Scheme != "https" || e.h2Blocked() {
 		return errFallbackH1
 	}
 	if sess == nil {
@@ -1164,7 +1383,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 		slug = "general"
 	}
 	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s/%d.ts?a=%d",
-		e.parsedBase.String(), url.PathEscape(slug), sidHex, seq, ack)
+		e.base().String(), url.PathEscape(slug), sidHex, seq, ack)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(wire))
 	if err != nil {
@@ -1173,7 +1392,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wire)), nil }
 	req.ContentLength = int64(len(wire))
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.parsedBase.String())
+	req.Header.Set("Origin", e.base().String())
 	req.Header.Set("Referer", e.refererFor(sess))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "*/*")
@@ -1197,7 +1416,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 	resp, err := e.xhttpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errFallbackH1) {
-			e.h2Unsupported.Store(true)
+			e.markH2Unsupported()
 		}
 		return err
 	}
@@ -1213,7 +1432,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 // (Content-Type видео-сегмента). Ответ читается стримингово: сервер сам закрывает
 // GET через 75–90 c, а клиент всегда может переоткрыть его с offset (Zero-Drop).
 func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sidHex string, offset uint64, token string) (*http.Response, error) {
-	if e.parsedBase.Scheme != "https" || e.h2Unsupported.Load() {
+	if e.base().Scheme != "https" || e.h2Blocked() {
 		return nil, errFallbackH1
 	}
 	if sess == nil {
@@ -1224,14 +1443,14 @@ func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sid
 		slug = "general"
 	}
 	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s.ts?o=%d&k=%s&r=%d",
-		e.parsedBase.String(), url.PathEscape(slug), sidHex, offset, url.QueryEscape(token), randRange(100000, 999999))
+		e.base().String(), url.PathEscape(slug), sidHex, offset, url.QueryEscape(token), randRange(100000, 999999))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.parsedBase.String())
+	req.Header.Set("Origin", e.base().String())
 	req.Header.Set("Referer", e.refererFor(sess))
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
@@ -1255,7 +1474,7 @@ func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sid
 	resp, err := e.xhttpClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errFallbackH1) {
-			e.h2Unsupported.Store(true)
+			e.markH2Unsupported()
 		}
 		return nil, err
 	}
@@ -1271,7 +1490,7 @@ func (e *BrowserEngine) refererFor(sess *SessionContext) string {
 	if sess != nil && sess.Referer != "" {
 		return sess.Referer
 	}
-	return e.parsedBase.String() + "/"
+	return e.base().String() + "/"
 }
 
 // RunEcoCache фоново догружает превью и .ts сегменты в рамках заданного % бюджета от VPN-трафика.
