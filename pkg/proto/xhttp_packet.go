@@ -64,9 +64,15 @@ func PacketNonce(prefix byte, seq uint64) [NonceSize]byte {
 	return n
 }
 
-// SealPacket шифрует plain и добавляет 4-байтовый BE-префикс длины шифртекста.
+// SealPacket шифрует plain и добавляет 4-байтовый BE-префикс длины шифртекста
+// (классический v2-формат: эпоха 0).
 func SealPacket(aead cipher.AEAD, prefix byte, seq uint64, plain []byte) []byte {
-	nonce := PacketNonce(prefix, seq)
+	return SealPacketEpoch(aead, prefix, 0, seq, plain)
+}
+
+// SealPacketEpoch — v3-формат с явной эпохой ratchet-а в nonce.
+func SealPacketEpoch(aead cipher.AEAD, prefix byte, epoch uint16, seq uint64, plain []byte) []byte {
+	nonce := PacketNonceEpoch(prefix, epoch, seq)
 	sealed := aead.Seal(nil, nonce[:], plain, nil)
 	out := make([]byte, 4+len(sealed))
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(sealed)))
@@ -74,9 +80,15 @@ func SealPacket(aead cipher.AEAD, prefix byte, seq uint64, plain []byte) []byte 
 	return out
 }
 
-// OpenPacket расшифровывает sealed (без 4-байтового префикса) с nonce от seq.
+// OpenPacket расшифровывает sealed (без 4-байтового префикса) с nonce от seq
+// (классический v2-формат: эпоха 0).
 func OpenPacket(aead cipher.AEAD, prefix byte, seq uint64, sealed []byte) ([]byte, error) {
-	nonce := PacketNonce(prefix, seq)
+	return OpenPacketEpoch(aead, prefix, 0, seq, sealed)
+}
+
+// OpenPacketEpoch — v3-формат с явной эпохой ratchet-а в nonce.
+func OpenPacketEpoch(aead cipher.AEAD, prefix byte, epoch uint16, seq uint64, sealed []byte) ([]byte, error) {
+	nonce := PacketNonceEpoch(prefix, epoch, seq)
 	plain, err := aead.Open(nil, nonce[:], sealed, nil)
 	if err != nil {
 		return nil, errors.New("packet aead open failed")
@@ -472,7 +484,8 @@ func IsDownlinkGap(err error) bool {
 }
 
 // NewSessionKeysFromRaw строит SessionKeys из сырых HKDF-ключей (packet-up клиент
-// выводит их детерминированно и не получает ack-кадр).
+// выводит их детерминированно и не получает ack-кадр). Сессия v3 (ratchet-эпохи
+// packet-up) помечается вызовавшим кодом: keys.V3 = true.
 func NewSessionKeysFromRaw(c2sKey, s2cKey []byte) (*SessionKeys, error) {
 	c2s, err := chacha20poly1305.New(c2sKey)
 	if err != nil {
@@ -482,7 +495,41 @@ func NewSessionKeysFromRaw(c2sKey, s2cKey []byte) (*SessionKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SessionKeys{C2S: c2s, S2C: s2c}, nil
+	return finishSessionKeys(&SessionKeys{
+		C2S:     c2s,
+		S2C:     s2c,
+		C2SRoot: append([]byte(nil), c2sKey...),
+		S2CRoot: append([]byte(nil), s2cKey...),
+	}), nil
+}
+
+// Эпоха ratchet-а для packet-up: v3-сессии кодируют эпоху в nonce, классические
+// v2-клиенты всегда шлют эпоху 0 (полная совместимость проводного формата).
+func (k *SessionKeys) uplinkEpoch(seq uint64) uint16 {
+	if k.V3 {
+		return PacketEpochOfSeq(seq)
+	}
+	return 0
+}
+
+// SealUplink шифрует uplink-пакет с учётом эпохи ratchet-а (v3) или без неё (v2).
+func (k *SessionKeys) SealUplink(seq uint64, plain []byte) []byte {
+	return SealPacketEpoch(k.C2SR, PacketNonceUplink, k.uplinkEpoch(seq), seq, plain)
+}
+
+// OpenUplink расшифровывает uplink-пакет с учётом эпохи ratchet-а.
+func (k *SessionKeys) OpenUplink(seq uint64, sealed []byte) ([]byte, error) {
+	return OpenPacketEpoch(k.C2SR, PacketNonceUplink, k.uplinkEpoch(seq), seq, sealed)
+}
+
+// SealDownlink шифрует downlink-кадр с учётом эпохи ratchet-а.
+func (k *SessionKeys) SealDownlink(seq uint64, plain []byte) []byte {
+	return SealDownlinkFrameEpoch(k.S2CR, k.uplinkEpoch(seq), seq, plain)
+}
+
+// ReadDownlinkFrame читает и расшифровывает downlink-кадр с учётом эпохи ratchet-а.
+func (k *SessionKeys) ReadDownlinkFrame(r io.Reader) (uint64, []byte, error) {
+	return readPacketDownlinkFrameEpoch(r, k.S2CR, k.V3)
 }
 
 // PacketChunkSize возвращает случайный размер uplink-чанка в диапазоне 32–256 КБ.
@@ -490,9 +537,15 @@ func PacketChunkSize() int {
 	return PacketMinChunkSize + rand.IntN(PacketMaxChunkSize-PacketMinChunkSize+1)
 }
 
-// SealDownlinkFrame кодирует кадр downlink-GET: [4B BE sealedLen][8B BE seq][sealed].
+// SealDownlinkFrame кодирует кадр downlink-GET: [4B BE sealedLen][8B BE seq][sealed]
+// (классический v2-формат: эпоха 0).
 func SealDownlinkFrame(aead cipher.AEAD, seq uint64, plain []byte) []byte {
-	nonce := PacketNonce(PacketNonceDownlink, seq)
+	return SealDownlinkFrameEpoch(aead, 0, seq, plain)
+}
+
+// SealDownlinkFrameEpoch — v3-формат с явной эпохой ratchet-а в nonce.
+func SealDownlinkFrameEpoch(aead cipher.AEAD, epoch uint16, seq uint64, plain []byte) []byte {
+	nonce := PacketNonceEpoch(PacketNonceDownlink, epoch, seq)
 	sealed := aead.Seal(nil, nonce[:], plain, nil)
 	out := make([]byte, 4+8+len(sealed))
 	binary.BigEndian.PutUint32(out[0:4], uint32(len(sealed)))
@@ -504,9 +557,13 @@ func SealDownlinkFrame(aead cipher.AEAD, seq uint64, plain []byte) []byte {
 // MaxPacketFrameSealed — жёсткий потолок sealed-части downlink-кадра (защита от OOM DoS).
 const MaxPacketFrameSealed = 8 + PacketMaxChunkSize + 4096
 
-// ReadPacketDownlinkFrame читает один кадр downlink-GET и расшифровывает его.
-// Возвращает seq кадра и полезные данные (без заголовка длины).
+// ReadPacketDownlinkFrame читает один кадр downlink-GET и расшифровывает его
+// (классический v2-формат: эпоха 0). Возвращает seq кадра и полезные данные.
 func ReadPacketDownlinkFrame(r io.Reader, aead cipher.AEAD) (uint64, []byte, error) {
+	return readPacketDownlinkFrameEpoch(r, aead, false)
+}
+
+func readPacketDownlinkFrameEpoch(r io.Reader, aead cipher.AEAD, useEpoch bool) (uint64, []byte, error) {
 	var lenHdr [4]byte
 	if _, err := io.ReadFull(r, lenHdr[:]); err != nil {
 		return 0, nil, err
@@ -524,7 +581,11 @@ func ReadPacketDownlinkFrame(r io.Reader, aead cipher.AEAD) (uint64, []byte, err
 	if _, err := io.ReadFull(r, sealed); err != nil {
 		return 0, nil, err
 	}
-	plain, err := OpenPacket(aead, PacketNonceDownlink, seq, sealed)
+	epoch := uint16(0)
+	if useEpoch {
+		epoch = PacketEpochOfSeq(seq)
+	}
+	plain, err := OpenPacketEpoch(aead, PacketNonceDownlink, epoch, seq, sealed)
 	if err != nil {
 		return 0, nil, err
 	}

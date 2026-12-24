@@ -141,7 +141,7 @@ func (c *Client) packetDownlinkRotation() (min, max time.Duration) {
 
 // dialPacketUpTunnel выполняет handshake (seq=0 POST) и возвращает слот yamux-пула.
 func (c *Client) dialPacketUpTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
-	pkt, c2sKey, s2cKey, _, _, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.CurrentServerTimeMs())
+	pkt, c2sKey, s2cKey, _, _, err := c.buildHandshake(visit.CurrentServerTimeMs())
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +150,9 @@ func (c *Client) dialPacketUpTunnel(ctx context.Context, visit *camouflage.Sessi
 	if err != nil {
 		return nil, err
 	}
+	// Клиент v3: включает эпохи ratchet-а packet-up (эпоха в nonce, совместимо
+	// по проводному формату со старыми серверами — они читают эпоху 0).
+	keys.V3 = true
 
 	sid := proto.NewPacketSID()
 	sidHex := hex.EncodeToString(sid[:])
@@ -374,7 +377,7 @@ func (cc *packetClientConn) runUplinkLoop() {
 // sendCloseMarker шлёт пустой uplink-пакет (data len = 0) — сигнал серверу закрыть сессию.
 func (cc *packetClientConn) sendCloseMarker() {
 	seq := cc.upSeq.Add(1)
-	wire := proto.SealPacket(cc.keys.C2S, proto.PacketNonceUplink, seq, proto.EncodePacketMsg(proto.PacketMsgClose, nil))
+	wire := cc.keys.SealUplink(seq, proto.EncodePacketMsg(proto.PacketMsgClose, nil))
 	ctx, cancel := context.WithTimeout(cc.runCtx, 5*time.Second)
 	defer cancel()
 	_ = cc.tr.PacketPOST(ctx, cc.sess, cc.sidHex, seq, cc.ackCounter.Load(), wire)
@@ -399,7 +402,7 @@ func (cc *packetClientConn) runAckTicker() {
 		if ack == 0 || lastSeq == 0 || cc.lastAckSent.Swap(ack) == ack {
 			continue
 		}
-		wire := proto.SealPacket(cc.keys.C2S, proto.PacketNonceUplink, lastSeq, proto.EncodePacketMsg(proto.PacketMsgData, nil))
+		wire := cc.keys.SealUplink(lastSeq, proto.EncodePacketMsg(proto.PacketMsgData, nil))
 		ctx, cancel := context.WithTimeout(cc.runCtx, 5*time.Second)
 		_ = cc.tr.PacketPOST(ctx, cc.sess, cc.sidHex, lastSeq, ack, wire)
 		cancel()
@@ -409,7 +412,7 @@ func (cc *packetClientConn) runAckTicker() {
 // sendChunkWithRetry шлёт один чанк до успеха (независимый POST можно повторять
 // сколько угодно — повторная доставка гасится reorder-ом сервера как дубликат).
 func (cc *packetClientConn) sendChunkWithRetry(seq uint64, chunk []byte) {
-	wire := proto.SealPacket(cc.keys.C2S, proto.PacketNonceUplink, seq, proto.EncodePacketMsg(proto.PacketMsgData, chunk))
+	wire := cc.keys.SealUplink(seq, proto.EncodePacketMsg(proto.PacketMsgData, chunk))
 	ack := cc.ackCounter.Load()
 
 	for attempt := 0; attempt < packetPOSTRetry; attempt++ {
@@ -482,7 +485,7 @@ func (cc *packetClientConn) runDownlinkLoop(ctx context.Context) {
 		// Читаем кадры до конца стрима (сервер закрывает через 45–90 c или клиент ротирует сам).
 		frames := 0
 		for {
-			seq, data, rerr := proto.ReadPacketDownlinkFrame(resp.Body, cc.keys.S2C)
+			seq, data, rerr := cc.keys.ReadDownlinkFrame(resp.Body)
 			if rerr != nil {
 				break
 			}

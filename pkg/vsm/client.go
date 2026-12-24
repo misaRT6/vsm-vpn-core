@@ -3,6 +3,7 @@ package vsm
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,13 @@ type ClientConfig struct {
 	UserPSKHex      string            `json:"userPskHex"`
 	RotationMinutes int               `json:"rotationMinutes"`
 	Camouflage      camouflage.Config `json:"camouflage"`
+	// PQPublicKey — публичный ключ ML-KEM-768 сервера (base64url, из vsm:// URI
+	// или client.json). Задан — клиент применяет PQ-гибридный handshake
+	// X25519+ML-KEM-768; пусто — классический X25519 (совместимость v2).
+	PQPublicKey string `json:"pqPublicKey,omitempty"`
+	// ShaperProfile — профиль адаптивного ML-DPI шейпера:
+	// "balanced" (default) | "off" | "stealth".
+	ShaperProfile string `json:"shaperProfile,omitempty"`
 }
 
 type ClientStats struct {
@@ -53,6 +61,7 @@ type Client struct {
 	serverPub *ecdh.PublicKey
 	psk       [32]byte
 	userID    [8]byte
+	pqPub     *mlkem.EncapsulationKey768 // nil = классический handshake
 	browser   *camouflage.BrowserEngine
 
 	mu             sync.RWMutex
@@ -77,6 +86,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid userPskHex: %w", err)
 	}
+	var pqPub *mlkem.EncapsulationKey768
+	if cfg.PQPublicKey != "" {
+		pqPub, err = proto.ParsePQPublicKeyB64(cfg.PQPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pqPublicKey: %w", err)
+		}
+	}
 	br, err := camouflage.NewBrowserEngine(cfg.Camouflage)
 	if err != nil {
 		return nil, err
@@ -93,8 +109,18 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		serverPub: pub,
 		psk:       psk,
 		userID:    uid,
+		pqPub:     pqPub,
 		browser:   br,
 	}, nil
+}
+
+// buildHandshake формирует handshake-пакет: PQ-гибрид (X25519+ML-KEM-768),
+// если ключ сервера сконфигурирован, иначе классический X25519.
+func (c *Client) buildHandshake(serverTimeMs int64) (packet []byte, c2sKey, s2cKey, hsKey []byte, nonce [proto.NonceSize]byte, err error) {
+	if c.pqPub != nil {
+		return proto.BuildClientHandshakePQ(c.serverPub, c.pqPub, c.psk, c.userID, serverTimeMs)
+	}
+	return proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, serverTimeMs)
 }
 
 func (c *Client) SetRawDialer(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
@@ -110,6 +136,12 @@ func (c *Client) wrapYamuxClient(aeadConn net.Conn) (*poolSlot, error) {
 	ymCfg.AcceptBacklog = 1024
 	ymCfg.LogOutput = io.Discard
 
+	// Adaptive ML-DPI shaper (coalescing аплинка + burst-shaping даунлинка)
+	// поверх AEAD-конна, под yamux — общий слой для всех трёх транспортов.
+	if prof := proto.ParseShaperProfile(c.cfg.ShaperProfile); prof != proto.ShaperOff {
+		aeadConn = proto.NewShapedConn(aeadConn, prof)
+	}
+
 	ymSess, err := yamux.Client(aeadConn, ymCfg)
 	if err != nil {
 		_ = aeadConn.Close()
@@ -119,7 +151,7 @@ func (c *Client) wrapYamuxClient(aeadConn net.Conn) (*poolSlot, error) {
 }
 
 func (c *Client) dialOneXHTTPTunnel(ctx context.Context, visit *camouflage.SessionContext) (*poolSlot, error) {
-	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.CurrentServerTimeMs())
+	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := c.buildHandshake(visit.CurrentServerTimeMs())
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +234,7 @@ func (c *Client) dialOneXHTTPTunnel(ctx context.Context, visit *camouflage.Sessi
 		ackData = ar.data
 	}
 
-	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce)
+	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce, true)
 	if err != nil {
 		cancelStream()
 		_ = pw.Close()
@@ -232,7 +264,7 @@ func (c *Client) dialOneWSTunnel(ctx context.Context, visit *camouflage.SessionC
 		return nil, err
 	}
 
-	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := proto.BuildClientHandshake(c.serverPub, c.psk, c.userID, visit.CurrentServerTimeMs())
+	pkt, c2sKey, s2cKey, hsKey, reqNonce, err := c.buildHandshake(visit.CurrentServerTimeMs())
 	if err != nil {
 		_ = ws.Close()
 		return nil, err
@@ -254,7 +286,7 @@ func (c *Client) dialOneWSTunnel(ctx context.Context, visit *camouflage.SessionC
 		return nil, errors.New("handshake failed or unexpected response")
 	}
 
-	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce)
+	keys, err := proto.OpenServerAck(ackData, hsKey, c2sKey, s2cKey, ephPub, reqNonce, true)
 	if err != nil {
 		_ = ws.Close()
 		return nil, err

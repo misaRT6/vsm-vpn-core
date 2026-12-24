@@ -48,6 +48,16 @@ func runKeygen(args []string) {
 	if err != nil {
 		log.Fatalf("psk error: %v", err)
 	}
+	// PQ-гибридный handshake: seed ML-KEM-768 для сервера, публичный ключ —
+	// в клиентский конфиг и vsm:// URI (параметр &pq=).
+	pqPrivB64, err := proto.GeneratePQSeedB64()
+	if err != nil {
+		log.Fatalf("pq keygen error: %v", err)
+	}
+	pqPubB64, err := proto.DerivePQPublicKeyB64(pqPrivB64)
+	if err != nil {
+		log.Fatalf("pq pubkey error: %v", err)
+	}
 	passHash, err := panel.HashPassword(rawPass)
 	if err != nil {
 		log.Fatalf("password hash error: %v", err)
@@ -76,6 +86,7 @@ func runKeygen(args []string) {
 		XHTTPPathPrefix: "/live/hls/stream/",
 		ServerPrivHex:   privHex,
 		ServerPubHex:    pubHex,
+		PQPrivateKey:    pqPrivB64,
 		AllowPrivate:    false,
 		RateLimitPerMin: 30,
 		Transport: vsm.TransportTuning{
@@ -96,8 +107,8 @@ func runKeygen(args []string) {
 				{Path: "/", Weight: 1, DelayMinMs: 120, DelayMaxMs: 420, FetchAssets: true},
 			},
 		},
-		// Дефолты профиля клиента: транспорт, режим XHTTP и Multi-CDN резервы
-		// попадают в vsm:// ссылки, /sub/<token> и экспорт client.json.
+		// Дефолты профиля клиента: транспорт, режим XHTTP, shaper, PQ-ключ и
+		// Multi-CDN резервы попадают в vsm:// ссылки, /sub/<token> и экспорт client.json.
 		ClientDefaults: vsm.ClientProfileDefaults{
 			UTLSFingerprint:  "chrome",
 			PoolSize:         6,
@@ -105,6 +116,8 @@ func runKeygen(args []string) {
 			DoHServer:        "https://1.1.1.1/dns-query",
 			Transport:        *transport,
 			XHTTPMode:        *xhttpMode,
+			ShaperProfile:    "balanced",
+			PQPublicKey:      pqPubB64,
 			FallbackBaseURLs: fallbackList,
 			TLSFragment: camouflage.TLSFragConfig{
 				Enabled: true, LengthMin: 120, LengthMax: 220, IntervalMinMs: 1, IntervalMaxMs: 3,
@@ -140,6 +153,8 @@ func runKeygen(args []string) {
 		RotationMinutes: 45,
 		Transport:       *transport,
 		XHTTPMode:       *xhttpMode,
+		PQPublicKey:     pqPubB64,
+		ShaperProfile:   "balanced",
 		Camouflage: camouflage.Config{
 			BaseURL:              strings.TrimRight(*domain, "/"),
 			FallbackBaseURLs:     fallbackList,

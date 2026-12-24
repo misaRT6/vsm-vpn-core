@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	mathrand "math/rand/v2"
@@ -79,6 +80,15 @@ type AEADStreamConn struct {
 	bytesSent  atomic.Int64
 	bytesRecv  atomic.Int64
 
+	// In-Session Forward Secrecy Ratchet (v3-сессии): ротация AEAD контрольным
+	// кадром внутри шифрованного канала.
+	keysV3     bool
+	dirSend    byte
+	dirRecv    byte
+	rekey      rekeyState
+	recvEpoch  uint32
+	shaperProf atomic.Int32 // профиль паддинга (ShaperProfile enum), см. shaper.go
+
 	hookMu    sync.RWMutex // защищает onTraffic: хук ставится после старта jitter-heartbeat горутины
 	onTraffic func(sent, recv int64)
 	closed    atomic.Bool
@@ -123,6 +133,10 @@ func NewAEADStreamConn(
 		recvAEAD:   recvA,
 		padRNG:     mathrand.NewChaCha8(rngSeed),
 		stopHB:     make(chan struct{}),
+		keysV3:     keys.V3,
+		dirSend:    sPref, // направление отправителя совпадает с префиксом его nonce
+		dirRecv:    rPref,
+		rekey:      newRekeyState(),
 	}
 	c.sendNonce[0] = sPref
 	c.recvNonce[0] = rPref
@@ -170,13 +184,7 @@ func (c *AEADStreamConn) fastRandInt(min, max int) int {
 }
 
 func (c *AEADStreamConn) computePadLen(dataLen int, seq uint64) int {
-	if seq < 12 || dataLen < 512 {
-		return c.fastRandInt(32, 320)
-	}
-	if dataLen >= 16200 {
-		return c.fastRandInt(0, 48)
-	}
-	return c.fastRandInt(16, 160)
+	return computePadLenShared(c.padRNG, c.shaperProf.Load(), dataLen, seq)
 }
 
 func (c *AEADStreamConn) sendFrame(chunk []byte, forcedPad int) error {
@@ -188,6 +196,14 @@ func (c *AEADStreamConn) sendFrame(chunk []byte, forcedPad int) error {
 	}
 	if c.sendSeq == math.MaxUint64 {
 		return errors.New("send nonce space exhausted")
+	}
+
+	// In-Session ratchet (v3): ротация ключа отправителя перед очередным кадром —
+	// контрольный кадр уходит текущим ключом, затем данные шифруются новым.
+	if c.keysV3 && c.rekey.due(c.bytesSent.Load(), time.Now()) {
+		if err := c.rekeySendLocked(); err != nil {
+			return err
+		}
 	}
 
 	seq := c.writeCount.Add(1)
@@ -244,6 +260,54 @@ func (c *AEADStreamConn) sendFrame(chunk []byte, forcedPad int) error {
 	return nil
 }
 
+// rekeySendLocked отправляет контрольный кадр KeyUpdate (свежий корень следующей
+// эпохи, зашифрованный текущим ключом) и переключает отправителя на новый ключ
+// с seq=0. Получатель применяет ротацию на границе кадра — без потерь.
+// Вызывается под writeMu.
+func (c *AEADStreamConn) rekeySendLocked() error {
+	root := randomRekeyRoot()
+	newAEAD, err := RekeyDeriveKey(root, c.dirSend, c.rekey.epoch+1)
+	if err != nil {
+		return fmt.Errorf("rekey derive: %w", err)
+	}
+	plain := make([]byte, 2+RekeyRootSize)
+	binary.BigEndian.PutUint16(plain[0:2], RekeyCtrlFrame)
+	copy(plain[2:], root)
+
+	binary.LittleEndian.PutUint64(c.sendNonce[4:12], c.sendSeq)
+	c.sendSeq++
+	sealed := c.sendAEAD.Seal(nil, c.sendNonce[:], plain, nil)
+
+	wire := make([]byte, 4+len(sealed))
+	binary.BigEndian.PutUint32(wire[0:4], uint32(len(sealed)))
+	copy(wire[4:], sealed)
+	if _, err := c.w.Write(wire); err != nil {
+		return err
+	}
+	if c.flushFn != nil {
+		c.flushFn()
+	}
+	c.sendAEAD = newAEAD
+	c.sendSeq = 0
+	c.rekey.rotate(c.bytesSent.Load(), time.Now())
+	return nil
+}
+
+// applyRekeyCtrl применяет контрольный кадр KeyUpdate на стороне приёмника
+// (под readMu): новый ключ эпохи и seq с нуля — строго на границе кадра.
+func (c *AEADStreamConn) applyRekeyCtrl(plain []byte) {
+	if len(plain) < 2+RekeyRootSize || binary.BigEndian.Uint16(plain[0:2]) != RekeyCtrlFrame {
+		return
+	}
+	newAEAD, err := RekeyDeriveKey(plain[2:2+RekeyRootSize], c.dirRecv, c.recvEpoch+1)
+	if err != nil {
+		return
+	}
+	c.recvEpoch++
+	c.recvAEAD = newAEAD
+	c.recvSeq = 0
+}
+
 func (c *AEADStreamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -274,6 +338,14 @@ func (c *AEADStreamConn) Read(p []byte) (int, error) {
 		plain, err := c.recvAEAD.Open(data[:0], c.recvNonce[:], data, nil)
 		if err != nil || len(plain) < FrameHdrSize {
 			return 0, errors.New("aead decrypt error")
+		}
+		// Контрольный кадр KeyUpdate (старший бит заголовка): применяем ротацию
+		// и пропускаем без доставки в верхний слой.
+		if len(plain) >= 2 && binary.BigEndian.Uint16(plain[0:2])&RekeyCtrlFrame != 0 {
+			c.applyRekeyCtrl(plain)
+			c.readBuf = plain[:0]
+			c.readOffset = 0
+			continue
 		}
 		realLen := int(binary.BigEndian.Uint16(plain[0:2]))
 		if FrameHdrSize+realLen > len(plain) {

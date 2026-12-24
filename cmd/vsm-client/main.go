@@ -106,6 +106,283 @@ func handleSocks5(conn net.Conn, client *vsm.Client) {
 }
 
 func handleSocks5UDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
+	// Full-Cone NAT: один yamux-поток с host "*" мультиплексирует все адресаты
+	// через один внешний UDP-сокет сервера (звонки/игры/HTTP3). Новый сервер
+	// сразу отвечает hello-маркером; старый мгновенно закрывает поток — тогда
+	// молча откатываемся на legacy-режим (отдельный поток на адресат).
+	if fc, ok := dialFullConeUDP(client); ok {
+		fullConeUDPAssociate(tcpCtrl, fc)
+		return
+	}
+	legacyUDPAssociate(tcpCtrl, client)
+}
+
+// udpFullConeHelloLen/Hello — hello-маркер v3 full-cone: len=2 < минимального
+// заголовка датаграммы (7 байт), поэтому с datagram-кадрами не спутается.
+const udpFullConeHelloLen = 2
+
+var udpFullConeHello = []byte{0xFF, 0xFE}
+
+// dialFullConeUDP открывает full-cone UDP-поток и проверяет поддержку сервера:
+// v3-сервер отвечает hello-маркером, старый — закрывает поток (неизвестный
+// адресат "*"). Таймаут/EOF/чужой маркер — откат на legacy.
+func dialFullConeUDP(client *vsm.Client) (net.Conn, bool) {
+	fc, err := client.OpenTargetStream(proto.CmdUDP, "*", 0)
+	if err != nil {
+		return nil, false
+	}
+	_ = fc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var lenBuf [2]byte
+	var rerr error
+	if _, rerr = io.ReadFull(fc, lenBuf[:]); rerr != nil {
+		_ = fc.SetReadDeadline(time.Time{})
+		_ = fc.Close()
+		return nil, false
+	}
+	hello := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+	if _, rerr = io.ReadFull(fc, hello); rerr != nil || udpFullConeHelloLen != len(hello) || !bytesEqual(hello, udpFullConeHello) {
+		_ = fc.SetReadDeadline(time.Time{})
+		_ = fc.Close()
+		return nil, false
+	}
+	_ = fc.SetReadDeadline(time.Time{})
+	return fc, true
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// fullConeUDPAssociate — SOCKS5 UDP ASSOCIATE поверх full-cone потока:
+// локальный UDP-сокет <-> один yamux-поток, адресаты мультиплексируются.
+func fullConeUDPAssociate(tcpCtrl net.Conn, fc net.Conn) {
+	defer fc.Close()
+
+	bindIP := net.ParseIP("127.0.0.1")
+	if ta, ok := tcpCtrl.LocalAddr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsUnspecified() {
+		bindIP = ta.IP
+	}
+	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0})
+	if err != nil {
+		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer udpLn.Close()
+
+	laddr := udpLn.LocalAddr().(*net.UDPAddr)
+	var rep []byte
+	if ip4 := laddr.IP.To4(); ip4 != nil {
+		rep = make([]byte, 10)
+		rep[0], rep[3] = 0x05, 0x01
+		copy(rep[4:8], ip4)
+		binary.BigEndian.PutUint16(rep[8:10], uint16(laddr.Port))
+	} else {
+		rep = make([]byte, 22)
+		rep[0], rep[3] = 0x05, 0x04
+		copy(rep[4:20], laddr.IP.To16())
+		binary.BigEndian.PutUint16(rep[20:22], uint16(laddr.Port))
+	}
+	if _, err := tcpCtrl.Write(rep); err != nil {
+		return
+	}
+
+	var clientAddrPtr atomic.Pointer[net.UDPAddr]
+	done := make(chan struct{}, 2)
+
+	go func() {
+		// TCP-контроль закрылся — гасим UDP-релей.
+		var tmp [16]byte
+		for {
+			if _, err := tcpCtrl.Read(tmp[:]); err != nil {
+				_ = udpLn.Close()
+				_ = fc.Close()
+				done <- struct{}{}
+				return
+			}
+		}
+	}()
+
+	// yamux-поток -> локальный UDP: [2B len][atyp/addr/port][data] -> SOCKS5-пакет.
+	go func() {
+		defer func() { done <- struct{}{} }()
+		var lenBuf [2]byte
+		for {
+			if _, err := io.ReadFull(fc, lenBuf[:]); err != nil {
+				return
+			}
+			n := int(binary.BigEndian.Uint16(lenBuf[:]))
+			if n < 1 || n > 65535 {
+				continue
+			}
+			frame := make([]byte, n)
+			if _, err := io.ReadFull(fc, frame); err != nil {
+				return
+			}
+			peerHost, peerPort, data, perr := parseUDPDatagramFrame(frame)
+			if perr != nil || len(data) == 0 {
+				continue
+			}
+			dst := clientAddrPtr.Load()
+			if dst == nil {
+				continue
+			}
+			pkt := buildSocks5UDPPacket(peerHost, peerPort, data)
+			_, _ = udpLn.WriteToUDP(pkt, dst)
+		}
+	}()
+
+	// Локальный UDP -> yamux-поток: SOCKS5-пакет -> [2B len][atyp/addr/port][data].
+	buf := make([]byte, 65535)
+	for {
+		n, srcAddr, err := udpLn.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		if cur := clientAddrPtr.Load(); cur == nil && srcAddr != nil {
+			cp := *srcAddr
+			clientAddrPtr.Store(&cp)
+		} else if cur != nil && srcAddr != nil && !cur.IP.Equal(srcAddr.IP) {
+			continue
+		}
+		if n < 10 || buf[2] != 0x00 {
+			continue
+		}
+		dstHost, dstPort, payload, ok := parseSocks5UDPDatagram(buf[:n])
+		if !ok {
+			continue
+		}
+		hdr := encodeUDPAddrHeaderBytes(dstHost, dstPort)
+		frame := make([]byte, 2+len(hdr)+len(payload))
+		binary.BigEndian.PutUint16(frame[0:2], uint16(len(hdr)+len(payload)))
+		copy(frame[2:], hdr)
+		copy(frame[2+len(hdr):], payload)
+		_ = fc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, werr := fc.Write(frame); werr != nil {
+			break
+		}
+	}
+	_ = udpLn.Close()
+	_ = fc.Close()
+	<-done
+}
+
+// parseUDPDatagramFrame разбирает [1B atyp][addr][2B port][data] — заголовок
+// датаграммы full-cone кадра плюс данные.
+func parseUDPDatagramFrame(frame []byte) (string, uint16, []byte, error) {
+	if len(frame) < 1 {
+		return "", 0, nil, io.ErrUnexpectedEOF
+	}
+	atyp := frame[0]
+	off := 1
+	var host string
+	switch atyp {
+	case 0x01:
+		if len(frame) < off+4+2 {
+			return "", 0, nil, io.ErrUnexpectedEOF
+		}
+		host = net.IP(frame[off : off+4]).String()
+		off += 4
+	case 0x03:
+		if len(frame) < off+1 {
+			return "", 0, nil, io.ErrUnexpectedEOF
+		}
+		dl := int(frame[off])
+		off++
+		if len(frame) < off+dl+2 {
+			return "", 0, nil, io.ErrUnexpectedEOF
+		}
+		host = string(frame[off : off+dl])
+		off += dl
+	case 0x04:
+		if len(frame) < off+16+2 {
+			return "", 0, nil, io.ErrUnexpectedEOF
+		}
+		host = net.IP(frame[off : off+16]).String()
+		off += 16
+	default:
+		return "", 0, nil, io.ErrUnexpectedEOF
+	}
+	port := binary.BigEndian.Uint16(frame[off : off+2])
+	off += 2
+	return host, port, frame[off:], nil
+}
+
+// encodeUDPAddrHeaderBytes кодирует адресат [1B atyp][addr][2B port].
+func encodeUDPAddrHeaderBytes(host string, port uint16) []byte {
+	ip := net.ParseIP(host)
+	if ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			out := make([]byte, 1+4+2)
+			out[0] = 0x01
+			copy(out[1:5], ip4)
+			binary.BigEndian.PutUint16(out[5:7], port)
+			return out
+		}
+		out := make([]byte, 1+16+2)
+		out[0] = 0x04
+		copy(out[1:17], ip.To16())
+		binary.BigEndian.PutUint16(out[17:19], port)
+		return out
+	}
+	h := []byte(host)
+	out := make([]byte, 1+1+len(h)+2)
+	out[0] = 0x03
+	out[1] = byte(len(h))
+	copy(out[2:2+len(h)], h)
+	binary.BigEndian.PutUint16(out[2+len(h):], port)
+	return out
+}
+
+// parseSocks5UDPDatagram разбирает заголовок SOCKS5 UDP-пакета клиента.
+func parseSocks5UDPDatagram(buf []byte) (string, uint16, []byte, bool) {
+	if len(buf) < 4 {
+		return "", 0, nil, false
+	}
+	atyp := buf[3]
+	off := 4
+	var host string
+	switch atyp {
+	case 0x01:
+		if len(buf) < off+4+2 {
+			return "", 0, nil, false
+		}
+		host = net.IP(buf[off : off+4]).String()
+		off += 4
+	case 0x03:
+		if len(buf) < off+1 {
+			return "", 0, nil, false
+		}
+		dl := int(buf[off])
+		off++
+		if len(buf) < off+dl+2 {
+			return "", 0, nil, false
+		}
+		host = string(buf[off : off+dl])
+		off += dl
+	case 0x04:
+		if len(buf) < off+16+2 {
+			return "", 0, nil, false
+		}
+		host = net.IP(buf[off : off+16]).String()
+		off += 16
+	default:
+		return "", 0, nil, false
+	}
+	port := binary.BigEndian.Uint16(buf[off : off+2])
+	off += 2
+	return host, port, buf[off:], true
+}
+
+// legacyUDPAssociate — прежний режим: отдельный yamux-UDP-поток на каждый адресат.
+func legacyUDPAssociate(tcpCtrl net.Conn, client *vsm.Client) {
 	bindIP := net.ParseIP("127.0.0.1")
 	if ta, ok := tcpCtrl.LocalAddr().(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsUnspecified() {
 		bindIP = ta.IP

@@ -1,0 +1,332 @@
+package proto
+
+// Adaptive ML-DPI Traffic Shaper — ломает статистические классификаторы
+// "TLS-in-TLS"/VPN-трафика на клиентской стороне, не роняя интерактивный RTT:
+//
+//   - Uplink Coalescing: серии мелких кадров yamux объединяются в адаптивном
+//     окне 4–12 мс перед отдачей в AEAD-конн. ОДИНОКИЙ кадр после простоя уходит
+//     мгновенно (минимальный пинг интерактива), сливать начинаем только когда
+//     кадры приходят пачкой. Порядок байт строго сохраняется.
+//   - Downlink Burst-Shaping: bulk-поток доставки сглаживается в профиль
+//     медиа/P2P-чанков (бёрсты 128–512 КБ + случайная пауза между бёрстами);
+//     при интерактивной активности (мелкие кадры) буферизация/паузы полностью
+//     отключаются на 1.5 с — DNS/RPC/игровые кадры идут без задержек.
+//   - Нелинейный паддинг: длины pad-а тянутся из степенного (не равномерного)
+//     распределения и гарантированно НЕ кратны 16 байтам (см. shaperPadLen).
+//
+// Шейпер — чистая обёртка net.Conn поверх AEAD-конна под yamux: он не знает
+// ни про TLS, ни про yamux, работает одинаково для WS, stream-one и packet-up.
+
+import (
+	"encoding/binary"
+	"math/rand/v2"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ShaperProfile — профиль адаптивного шейпера.
+type ShaperProfile string
+
+const (
+	ShaperOff      ShaperProfile = "off"
+	ShaperBalanced ShaperProfile = "balanced"
+	ShaperStealth  ShaperProfile = "stealth"
+)
+
+// ParseShaperProfile разбирает профиль из конфига (пустое/неизвестное — balanced).
+func ParseShaperProfile(s string) ShaperProfile {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "off":
+		return ShaperOff
+	case "stealth":
+		return ShaperStealth
+	default:
+		return ShaperBalanced
+	}
+}
+
+const (
+	shaperCoalesceFlushBytes = 1200                    // накопили MTU-подобный объём — отдаём сразу
+	shaperInteractiveFrame   = 512                     // кадр меньше — признак интерактива
+	shaperInteractiveHold    = 1500 * time.Millisecond // авто-отключение буферизации
+	shaperBurstMin           = 128 << 10               // бёрст downlink 128 КБ
+	shaperBurstMax           = 512 << 10               // бёрст downlink 512 КБ
+)
+
+// coalesceWindow — адаптивное окно слияния аплинка (случайное на каждый цикл):
+// 4–8 мс balanced, 8–12 мс stealth.
+func (s *shapedConn) coalesceWindow() time.Duration {
+	if s.profile == ShaperStealth {
+		return time.Duration(8+rand.IntN(5)) * time.Millisecond
+	}
+	return time.Duration(4+rand.IntN(5)) * time.Millisecond
+}
+
+// burstGap — случайная пауза между downlink-бёрстами (не периодическая:
+// равномерный джиттер ломает лаг-автокорреляцию IAT).
+func (s *shapedConn) burstGap() time.Duration {
+	if s.profile == ShaperStealth {
+		return time.Duration(500+rand.IntN(2500)) * time.Microsecond
+	}
+	return time.Duration(200+rand.IntN(1000)) * time.Microsecond
+}
+
+// shaperPadLen — нелинейный случайный паддинг в [minPad, maxPad]:
+// степенное распределение (мелкие паддинги чаще крупных, без равномерных
+// пиков гистограммы) с жёсткой гарантией НЕ кратности 16 байтам.
+// Используется и без включённого шейпера (см. computePadLenShared).
+func shaperPadLen(rng *rand.ChaCha8, minPad, maxPad int) int {
+	if maxPad < minPad {
+		maxPad = minPad
+	}
+	span := maxPad - minPad + 1
+	if span > 1 {
+		// Нелинейность через квадратичный вес: u^2 смещает выбор к малым паддингам —
+		// гистограмма длин перестаёт быть равномерной (анти-фолдинг ML-классификаторов).
+		var b [8]byte
+		_, _ = rng.Read(b[:])
+		u := float64(binary.BigEndian.Uint64(b[:])>>11) / float64(1<<53) // [0,1)
+		minPad += int(u * u * float64(span-1))
+	}
+	// Гарантия «НЕ кратный 16»: сдвигаем кратные значения на 1..14.
+	if minPad%16 == 0 {
+		var j [1]byte
+		_, _ = rng.Read(j[:])
+		minPad += 1 + int(j[0])%14
+	}
+	return minPad
+}
+
+// shapedConn — обёртка net.Conn: coalescing аплинка + burst-shaping даунлинка.
+type shapedConn struct {
+	net.Conn
+	profile ShaperProfile
+
+	mu          sync.Mutex
+	pending     []byte
+	pendingAt   time.Time // нулевое значение = пустой буфер
+	lastFlush   time.Time
+	pendingErr  error // ошибка отложенной записи всплывает на следующем Write/Close
+	flushWake   chan struct{}
+	closeOnce   sync.Once
+	closeDone   chan struct{}
+	flusherOnce sync.Once
+
+	downMu           sync.Mutex
+	interactiveUntil time.Time
+	burstBudget      int
+}
+
+// NewShapedConn оборачивает конн шейпером (для ShaperOff возвращает конн как есть).
+func NewShapedConn(conn net.Conn, profile ShaperProfile) net.Conn {
+	if profile == ShaperOff {
+		return conn
+	}
+	s := &shapedConn{
+		Conn:      conn,
+		profile:   profile,
+		flushWake: make(chan struct{}),
+		closeDone: make(chan struct{}),
+	}
+	s.runFlusher()
+	return s
+}
+
+// runFlusher — фоновый сброс накопленного аплинка по истечении окна слияния.
+// Пауза между циклами СЛУЧАЙНАЯ (1–4 мс): фиксированный тикер внёс бы
+// периодичность в IAT кадров на проводе (см. TestMLDPIStatisticalAudit).
+func (s *shapedConn) runFlusher() {
+	s.flusherOnce.Do(func() {
+		go func() {
+			for {
+				delay := time.Duration(1000+rand.IntN(3000)) * time.Microsecond
+				select {
+				case <-s.closeDone:
+					return
+				case <-time.After(delay):
+				}
+				s.mu.Lock()
+				if len(s.pending) == 0 || time.Since(s.pendingAt) < s.coalesceWindow() {
+					s.mu.Unlock()
+					continue
+				}
+				buf := s.pending
+				s.pending = nil
+				s.pendingAt = time.Time{}
+				s.lastFlush = time.Now()
+				s.mu.Unlock()
+				if _, err := s.Conn.Write(buf); err != nil {
+					s.mu.Lock()
+					s.pendingErr = err
+					s.mu.Unlock()
+				}
+			}
+		}()
+	})
+}
+
+// Write шейпирует аплинк: одинокий кадр после простоя — мгновенно; серия мелких
+// кадров — слияние в окне до shaperCoalesceFlushBytes. Порядок байт сохранён.
+func (s *shapedConn) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.pendingErr != nil {
+		err := s.pendingErr
+		s.pendingErr = nil
+		s.mu.Unlock()
+		return 0, err
+	}
+	if len(s.pending) > 0 {
+		// Есть неотправленный хвост — только дополнение в конец (порядок!).
+		s.pending = append(s.pending, p...)
+		total := len(s.pending)
+		flush := total >= shaperCoalesceFlushBytes || time.Since(s.pendingAt) >= s.coalesceWindow()
+		buf := s.pending
+		if flush {
+			s.pending = nil
+			s.pendingAt = time.Time{}
+			s.lastFlush = time.Now()
+		}
+		s.mu.Unlock()
+		if !flush {
+			return len(p), nil
+		}
+		_, err := s.Conn.Write(buf)
+		return len(p), err
+	}
+	if s.profile != ShaperOff && len(p) < shaperCoalesceFlushBytes {
+		now := time.Now()
+		if now.Sub(s.lastFlush) > s.coalesceWindow() {
+			// Одинокий интерактивный кадр после простоя — мгновенно (минимальный пинг).
+			s.lastFlush = now
+			s.mu.Unlock()
+			_, err := s.Conn.Write(p)
+			return len(p), err
+		}
+		// Пачка мелких кадров: копим в окне слияния.
+		s.pending = append(s.pending, p...)
+		s.pendingAt = now
+		s.mu.Unlock()
+		return len(p), nil
+	}
+	s.lastFlush = time.Now()
+	s.mu.Unlock()
+	_, err := s.Conn.Write(p)
+	return len(p), err
+}
+
+// Read шейпирует даунлинк: bulk-поток — бёрстами 128–512 КБ со случайной
+// паузой между ними; интерактив (мелкие кадры) — passthrough на 1.5 с.
+func (s *shapedConn) Read(p []byte) (int, error) {
+	n, err := s.Conn.Read(p)
+	if s.profile == ShaperOff || n <= 0 {
+		return n, err
+	}
+	now := time.Now()
+	if n < shaperInteractiveFrame {
+		s.downMu.Lock()
+		s.interactiveUntil = now.Add(shaperInteractiveHold)
+		s.downMu.Unlock()
+		return n, err
+	}
+	s.downMu.Lock()
+	if now.Before(s.interactiveUntil) {
+		s.downMu.Unlock()
+		return n, err
+	}
+	s.burstBudget -= n
+	if s.burstBudget > 0 {
+		s.downMu.Unlock()
+		return n, err
+	}
+	s.burstBudget = shaperBurstMin + rand.IntN(shaperBurstMax-shaperBurstMin+1)
+	s.downMu.Unlock()
+	// Граница бёрста: короткая случайная пауза — сглаживание в профиль медиа-чанков.
+	time.Sleep(s.burstGap())
+	return n, err
+}
+
+func (s *shapedConn) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		buf := s.pending
+		s.pending = nil
+		s.pendingAt = time.Time{}
+		perr := s.pendingErr
+		s.pendingErr = nil
+		s.mu.Unlock()
+		if len(buf) > 0 {
+			_, werr := s.Conn.Write(buf)
+			if werr != nil {
+				err = werr
+			}
+		}
+		if perr != nil && err == nil {
+			err = perr
+		}
+		close(s.closeDone)
+		err2 := s.Conn.Close()
+		if err == nil {
+			err = err2
+		}
+	})
+	return err
+}
+
+// SetShaperProfile задаёт профиль паддинга AEAD-конна (вызывается до старта трафика).
+func (c *AEADWSConn) SetShaperProfile(p ShaperProfile) {
+	c.shaperProf.Store(int32(shaperProfileEnum(p)))
+}
+
+func (c *AEADStreamConn) SetShaperProfile(p ShaperProfile) {
+	c.shaperProf.Store(int32(shaperProfileEnum(p)))
+}
+
+func shaperProfileEnum(p ShaperProfile) int32 {
+	switch p {
+	case ShaperOff:
+		return 0
+	case ShaperStealth:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// computePadLenShared — общая политика паддинга WS/stream-one коннов:
+// нелинейный паддинг (не кратный 16), расширенные диапазоны в stealth,
+// классическое равномерное распределение v2 при off.
+func computePadLenShared(rng *rand.ChaCha8, prof int32, dataLen int, seq uint64) int {
+	var minPad, maxPad int
+	switch {
+	case seq < 12 || dataLen < 512:
+		minPad, maxPad = 32, 320
+	case dataLen >= 16200:
+		minPad, maxPad = 0, 48
+	default:
+		minPad, maxPad = 16, 160
+	}
+	if ShaperProfile(prof) == ShaperStealth {
+		switch {
+		case seq < 12 || dataLen < 512:
+			minPad, maxPad = 64, 512
+		case dataLen >= 16200:
+			minPad, maxPad = 0, 64
+		default:
+			minPad, maxPad = 32, 256
+		}
+	}
+	if prof == 0 { // off: равномерное распределение v2 (с гарантией не-кратности 16)
+		pad := minPad + int(rng.Uint64()%uint64(maxPad-minPad+1))
+		if pad%16 == 0 {
+			pad++
+		}
+		return pad
+	}
+	return shaperPadLen(rng, minPad, maxPad)
+}
+
+var _ = atomic.Int32{} // атомарный профиль хранится в полях shaperProf коннов

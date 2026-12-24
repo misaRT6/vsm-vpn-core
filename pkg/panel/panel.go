@@ -395,6 +395,16 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	if len(cd.FallbackBaseURLs) > 0 {
 		q.Set("cdn", strings.Join(cd.FallbackBaseURLs, ","))
 	}
+	// PQ-гибридный handshake: публичный ключ ML-KEM-768 выводится из pqPrivateKey
+	// сервера и уходит в URI/QR//sub — клиент применяет X25519+ML-KEM-768.
+	if cfg.PQPrivateKey != "" {
+		if pqPub, perr := proto.DerivePQPublicKeyB64(cfg.PQPrivateKey); perr == nil {
+			q.Set("pq", pqPub)
+		}
+	}
+	if sp := strings.TrimSpace(cd.ShaperProfile); sp != "" && sp != "balanced" {
+		q.Set("shaper", sp)
+	}
 	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
 		q.Set("wsPath", cfg.WSPathPrefix)
 	}
@@ -465,6 +475,8 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		RotationMinutes: rotMin,
 		Transport:       defaultStr(cd.Transport, "xhttp"),
 		XHTTPMode:       defaultStr(cd.XHTTPMode, "stream-one"),
+		PQPublicKey:     cd.PQPublicKey,
+		ShaperProfile:   defaultStr(cd.ShaperProfile, "balanced"),
 		Camouflage: camouflage.Config{
 			BaseURL:              baseURL,
 			FallbackBaseURLs:     cd.FallbackBaseURLs,

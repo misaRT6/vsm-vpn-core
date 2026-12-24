@@ -21,7 +21,6 @@ package vsm
 import (
 	"bytes"
 	"context"
-	"crypto/cipher"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -137,7 +136,7 @@ func (s *EdgeServer) packetReg() *packetSessionRegistry {
 type packetServerConn struct {
 	reorderOut <-chan []byte
 	ring       *proto.DownlinkRing
-	s2c        cipher.AEAD
+	keys       *proto.SessionKeys // S2C-шифрование downlink с учётом эпох ratchet-а
 	local      net.Addr
 	remote     net.Addr
 	writeCtx   context.Context // контекст жизни сессии (для блокирующего PushWait)
@@ -157,7 +156,7 @@ func newPacketServerConn(ps *packetSession, remote string, writeCtx context.Cont
 	return &packetServerConn{
 		reorderOut: ps.reorder.Out(),
 		ring:       ps.ring,
-		s2c:        ps.keys.S2C,
+		keys:       ps.keys,
 		local:      packetDummyAddr("packet-up-local"),
 		remote:     packetDummyAddr(remote),
 		writeCtx:   writeCtx,
@@ -231,7 +230,7 @@ func (c *packetServerConn) Write(p []byte) (int, error) {
 			chunk = chunk[:chunkLimit]
 		}
 		seq := c.writeSeq.Load()
-		frame := proto.SealDownlinkFrame(c.s2c, seq, proto.EncodePacketPlain(chunk))
+		frame := c.keys.SealDownlink(seq, proto.EncodePacketPlain(chunk))
 		if err := c.ring.PushWait(c.writeCtx, seq, frame); err != nil {
 			return total, err
 		}
@@ -253,6 +252,23 @@ func (s *EdgeServer) servePacketDecoy(w http.ResponseWriter, r *http.Request, rp
 		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(consumed), r.Body))
 	}
 	rp.ServeHTTP(w, r)
+}
+
+// packetPostResponse — CDN-совместимое тело ответа на валидный uplink-POST:
+// реалистичный JSON телеметрии 32–96 байт (как ответ API HLS-энкодера) вместо
+// голого статуса. Анти-зондирование: ответ неотличим от легального API сайта.
+func (s *EdgeServer) packetPostResponse(seq uint64) []byte {
+	idLen := 4 + packetRandInt(0, 20) // 4..24 hex-символа => тело 32..96 байт
+	id := make([]byte, (idLen+1)/2)
+	if _, err := cryptorand.Read(id); err != nil {
+		// id — косметика ответа; при отказе CSPRNG (не наблюдалось в Linux/Windows)
+		// детерминированный резерв сохраняет формат и не роняет трафик-путь.
+		for i := range id {
+			id[i] = byte("0123456789abcdef"[i%16])
+		}
+	}
+	body := fmt.Sprintf("{\"ok\":true,\"seq\":%d,\"ts\":%d,\"id\":\"%s\"}", seq, time.Now().Unix(), hex.EncodeToString(id)[:idLen])
+	return []byte(body)
 }
 
 // handlePacketUpPOST обрабатывает uplink-POST /{channel}/{sid}/{seq}.ts?a={ack}.
@@ -307,7 +323,7 @@ func (s *EdgeServer) handlePacketUpPOST(
 		sysRestore()
 		return
 	}
-	sealed, aerr := proto.OpenPacket(ps.keys.C2S, proto.PacketNonceUplink, seq, body[4:4+sealedLen])
+	sealed, aerr := ps.keys.OpenUplink(seq, body[4:4+sealedLen])
 	if aerr != nil {
 		// Неверный AEAD — подмена или бот DPI: прозрачная приманка.
 		s.probesBlocked.Add(1)
@@ -355,11 +371,16 @@ func (s *EdgeServer) handlePacketUpPOST(
 		}
 	}
 
-	// CDN-совместимый ответ: 200 c коротким mp2t-телом (как ответ HLS-энкодера).
-	w.Header().Set("Content-Type", "video/mp2t")
-	w.Header().Set("Cache-Control", "no-store")
+	// CDN-совместимый ответ: 200 с реалистичным JSON-телом (как ответ API
+	// медиа-сервиса) + анти-кэш заголовки CDN.
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("CDN-Cache-Control", "no-store")
+	w.Header().Set("Surrogate-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte{0x47, 0x40, 0x00, 0x10}) // MPEG-TS sync byte заголовок
+	_, _ = w.Write(s.packetPostResponse(seq))
 }
 
 // handlePacketUpHandshake валидирует seq=0 POST и создаёт сессию.
@@ -372,7 +393,7 @@ func (s *EdgeServer) handlePacketUpHandshake(
 	clientIP string,
 	decoy func(),
 ) {
-	keys, _, err := proto.VerifyClientHandshake(body, s.serverPriv, s.userReg, s.nonceCache)
+	keys, _, err := proto.VerifyClientHandshake(body, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
 		s.handshakesFail.Add(1)
 		s.probesBlocked.Add(1)

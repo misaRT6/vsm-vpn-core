@@ -276,7 +276,7 @@ func (s *EdgeServer) serveYamuxStreams(ysess *yamux.Session, user string, v *vsm
 			continue
 		}
 		s.activeStreams.Add(1)
-		go handleYamuxStream(stream, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts, tu.udpTimeout, func() {
+		go s.handleYamuxStream(stream, user, acl, tu, func() {
 			v.streams.Add(-1)
 			s.activeStreams.Add(-1)
 		})

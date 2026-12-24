@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -63,6 +64,11 @@ type ClientProfileDefaults struct {
 	// XHTTPMode — режим XHTTP: "stream-one" (default) | "packet-up"
 	// (packet-up — под буферизирующие CDN: Яндекс CDN / CDNvideo / TurboFlair / cdnnow! / Cloudflare).
 	XHTTPMode string `json:"xhttpMode,omitempty"`
+	// ShaperProfile — профиль адаптивного ML-DPI шейпера: "balanced" (default) | "off" | "stealth".
+	ShaperProfile string `json:"shaperProfile,omitempty"`
+	// PQPublicKey — публичный ключ ML-KEM-768 сервера (base64url) для
+	// PQ-гибридного handshake; попадает в vsm:// URI (&pq=) и client.json.
+	PQPublicKey string `json:"pqPublicKey,omitempty"`
 	// FallbackBaseURLs — резервные CDN-домены для Multi-CDN failover.
 	FallbackBaseURLs []string                  `json:"fallbackBaseUrls,omitempty"`
 	TLSFragment      camouflage.TLSFragConfig  `json:"tlsFragment,omitempty"`
@@ -91,13 +97,17 @@ type liveSession struct {
 }
 
 type ServerConfig struct {
-	ListenAddr      string                 `json:"listenAddr"`
-	PublicDomain    string                 `json:"publicDomain,omitempty"`
-	RelayUpstream   string                 `json:"relayUpstream"`
-	WSPathPrefix    string                 `json:"wsPathPrefix,omitempty"`    // default "/live/chat/"
-	XHTTPPathPrefix string                 `json:"xhttpPathPrefix,omitempty"` // default "/live/hls/stream/"
-	ServerPrivHex   string                 `json:"serverPrivHex"`
-	ServerPubHex    string                 `json:"serverPubHex,omitempty"`
+	ListenAddr      string `json:"listenAddr"`
+	PublicDomain    string `json:"publicDomain,omitempty"`
+	RelayUpstream   string `json:"relayUpstream"`
+	WSPathPrefix    string `json:"wsPathPrefix,omitempty"`    // default "/live/chat/"
+	XHTTPPathPrefix string `json:"xhttpPathPrefix,omitempty"` // default "/live/hls/stream/"
+	ServerPrivHex   string `json:"serverPrivHex"`
+	ServerPubHex    string `json:"serverPubHex,omitempty"`
+	// PQPrivateKey — seed ML-KEM-768 (base64url, crypto/mlkem) для PQ-гибридного
+	// handshake X25519+ML-KEM-768. Пусто — принимаются только классические v2.
+	// Сервер с настроенным ключом одновременно принимает v2 и PQ клиентов.
+	PQPrivateKey    string                 `json:"pqPrivateKey,omitempty"`
 	AllowPrivate    bool                   `json:"allowPrivate"`
 	BlockedDomains  []string               `json:"blockedDomains,omitempty"`
 	BlockedCIDRs    []string               `json:"blockedCidrs,omitempty"`
@@ -378,9 +388,11 @@ type EdgeServer struct {
 	wsPathPrefix    string
 	xhttpPathPrefix string
 	serverPriv      *ecdh.PrivateKey
+	pqPriv          *mlkem.DecapsulationKey768 // nil = PQ-handshake отключён
 	userReg         *proto.UserRegistry
 	nonceCache      *proto.NonceCache
 	limiter         *ipRateLimiter
+	udpNAT          *udpNATTable // Full-Cone NAT привязки (UDP-over-VSM)
 	wsUpgrader      websocket.Upgrader
 	startedAt       int64
 
@@ -482,6 +494,13 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid serverPrivHex: %w", err)
 	}
+	var pqPriv *mlkem.DecapsulationKey768
+	if cfg.PQPrivateKey != "" {
+		pqPriv, err = proto.ParsePQPrivateKeyB64(cfg.PQPrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pqPrivateKey: %w", err)
+		}
+	}
 	if cfg.ServerPubHex == "" {
 		cfg.ServerPubHex = hex.EncodeToString(serverPriv.PublicKey().Bytes())
 	}
@@ -506,9 +525,11 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 		wsPathPrefix:    normalizeWSPrefix(cfg.WSPathPrefix),
 		xhttpPathPrefix: normalizeXHTTPPrefix(cfg.XHTTPPathPrefix),
 		serverPriv:      serverPriv,
+		pqPriv:          pqPriv,
 		userReg:         userReg,
 		nonceCache:      proto.NewNonceCache(),
 		limiter:         newIPRateLimiter(),
+		udpNAT:          newUDPNATTable(),
 		startedAt:       time.Now().Unix(),
 		userStats:       make(map[string]*userCounters),
 		liveSess:        make(map[string]*liveSession),
@@ -546,6 +567,7 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 
 	go s.runThroughputSampler()
 	go s.runPacketSessionReaper()
+	go s.runUDPNATReaper()
 	s.AddLog("INFO", "SYS", "", "", fmt.Sprintf("VSM EdgeServer initialized (decoy=%s, ws=%s)", cfg.RelayUpstream, s.wsPathPrefix))
 	return s, nil
 }
@@ -927,7 +949,8 @@ func (s *EdgeServer) handleXHTTP(
 		return
 	}
 	frameLen := int(binary.BigEndian.Uint16(lenHdr[:]))
-	if lenHdr[0] == '{' || frameLen < 64 || frameLen > 1024 {
+	// Лимит достаточен для PQ-гибридного handshake (X25519+ML-KEM-768, до 1677 байт).
+	if lenHdr[0] == '{' || frameLen < 64 || frameLen > 2048 {
 		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(lenHdr[:]), r.Body))
 		s.decoyHits.Add(1)
 		rp.ServeHTTP(w, r)
@@ -954,7 +977,7 @@ func (s *EdgeServer) handleXHTTP(
 		return
 	}
 
-	keys, ackPacket, err := proto.VerifyClientHandshake(payload, s.serverPriv, s.userReg, s.nonceCache)
+	keys, ackPacket, err := proto.VerifyClientHandshake(payload, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
 		s.handshakesFail.Add(1)
 		s.probesBlocked.Add(1)
@@ -1091,7 +1114,7 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keys, ackPacket, err := proto.VerifyClientHandshake(firstPayload, s.serverPriv, s.userReg, s.nonceCache)
+	keys, ackPacket, err := proto.VerifyClientHandshake(firstPayload, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
 		s.handshakesFail.Add(1)
 		s.probesBlocked.Add(1)
@@ -1131,7 +1154,10 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.runYamuxServerOnConn(aeadConn, keys.UserName, v, acl, tu, nil)
 }
 
-func handleYamuxStream(stream net.Conn, allowPrivate bool, blockedDomains []string, blockedCIDRs []*net.IPNet, blockedPorts []uint16, udpTimeoutSec int, onDone func()) {
+// handleYamuxStream — маршрутизация yamux-потока: TCP-цель, legacy UDP (один
+// адресат на поток) или Full-Cone NAT (host "*" — все адресаты через один
+// внешний сокет, для звонков/игр/HTTP3).
+func (s *EdgeServer) handleYamuxStream(stream net.Conn, user string, acl aclSnapshot, tu yamuxTunables, onDone func()) {
 	defer func() {
 		_ = stream.Close()
 		if onDone != nil {
@@ -1148,20 +1174,26 @@ func handleYamuxStream(stream net.Conn, allowPrivate bool, blockedDomains []stri
 
 	switch cmd {
 	case proto.CmdTCP:
-		target, err := dialTargetTCP(host, port, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts)
+		target, err := dialTargetTCP(host, port, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts)
 		if err != nil {
 			return
 		}
 		proto.RelayBiDi(stream, target)
 
 	case proto.CmdUDP:
-		udpConn, err := dialTargetUDP(host, port, allowPrivate, blockedDomains, blockedCIDRs, blockedPorts)
+		// Full-Cone NAT: host "*" — один внешний сокет на поток, мультиплексирование
+		// всех адресатов с SSRF-проверкой каждого и drop-tail устаревших датаграмм.
+		if host == udpFullConeHost && port == 0 {
+			s.handleUDPFullCone(stream, user, acl, nil)
+			return
+		}
+		udpConn, err := dialTargetUDP(host, port, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts)
 		if err != nil {
 			return
 		}
 		defer udpConn.Close()
 
-		udpDur := time.Duration(udpTimeoutSec) * time.Second
+		udpDur := time.Duration(tu.udpTimeout) * time.Second
 		done := make(chan struct{}, 2)
 		go func() {
 			defer func() { done <- struct{}{} }()

@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -335,10 +336,55 @@ func deriveKeys(shared, psk, ephPub, nonce []byte) (hsKey, c2sKey, s2cKey []byte
 	return buf[0:32], buf[32:64], buf[64:96], nil
 }
 
+// SessionKeys — сессионные AEAD-ключи. C2S/S2C — базовые ключи эпохи 0
+// (совместимость с v2, GET-токены packet-up). C2SRoot/S2CRoot — корневой
+// материал для In-Session Forward Secrecy Ratchet (rekey.go). C2SR/S2CR —
+// готовые ротируемые обёртки (эпоха в nonce), эквивалентные базовым ключам
+// до первой ротации. V3 — признак v3-сессии (клиент применил v3-AAD при
+// seal handshake-блока): разрешает ratchet/эпохи packet-up. У классических
+// v2-клиентов V3=false — их проводной формат не меняется вовсе.
 type SessionKeys struct {
 	UserName string
 	C2S      cipher.AEAD
 	S2C      cipher.AEAD
+	C2SRoot  []byte
+	S2CRoot  []byte
+	C2SR     cipher.AEAD
+	S2CR     cipher.AEAD
+	V3       bool
+}
+
+// finishSessionKeys строит ротируемые обёртки из базовых AEAD и корней.
+func finishSessionKeys(keys *SessionKeys) *SessionKeys {
+	if keys.C2SRoot != nil {
+		keys.C2SR = newRotatingAEAD(keys.C2S, keys.C2SRoot, RekeyDirC2S)
+	} else {
+		keys.C2SR = keys.C2S
+	}
+	if keys.S2CRoot != nil {
+		keys.S2CR = newRotatingAEAD(keys.S2C, keys.S2CRoot, RekeyDirS2C)
+	} else {
+		keys.S2CR = keys.S2C
+	}
+	return keys
+}
+
+// v3AADLabel — доменный маркер v3-сессии в additional data handshake-блока.
+// На проводе его нет: AEAD-тег связывает метку с шифртекстом, а сервер
+// различает v3/v2 строго пробной расшифровкой (без magic-байтов и полей версии).
+var v3AADLabel = []byte("vsm-v3-session")
+
+// handshakeAAD формирует additional data handshake-блока из базовых байт
+// ephPub||userTag (+ метка v3). База известна ДО сборки пакета — на сервере
+// это packet[:40].
+func handshakeAAD(base []byte, v3 bool) []byte {
+	if !v3 {
+		return base
+	}
+	out := make([]byte, 0, len(base)+len(v3AADLabel))
+	out = append(out, base...)
+	out = append(out, v3AADLabel...)
+	return out
 }
 
 // BuildClientHandshake формирует скрытый X25519 + ChaCha20Poly1305 пакет без открытых magic-байтов.
@@ -382,9 +428,12 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 	plain[8] = byte(padLen & 0xff)
 	_, _ = rand.Read(plain[9:])
 
-	aad := make([]byte, EphPubSize+UserTagSize)
-	copy(aad[0:EphPubSize], ephPub)
-	copy(aad[EphPubSize:], userTag[:])
+	// v3-клиент связывает AEAD-тег handshake-блока с меткой версии (additional
+	// data) — на проводе метки нет, сервер распознаёт пробной расшифровкой.
+	aadBase := make([]byte, 0, EphPubSize+UserTagSize)
+	aadBase = append(aadBase, ephPub...)
+	aadBase = append(aadBase, userTag[:]...)
+	aad := handshakeAAD(aadBase, true)
 
 	ct := aead.Seal(nil, nonce[:], plain, aad)
 
@@ -397,7 +446,17 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 }
 
 // VerifyClientHandshake проверяет первый бинарный пакет и возвращает сессионные AEAD и Ack-пакет.
-func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *UserRegistry, replay *NonceCache) (*SessionKeys, []byte, error) {
+// Сервер одновременно принимает классические v2-пакеты (X25519) и PQ-гибридные
+// (X25519 + ML-KEM-768): различение строго по длине пакета и пробной расшифровке
+// с проверкой AEAD-тега — без открытых magic-байтов и полей версии.
+func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, pqPriv *mlkem.DecapsulationKey768, reg *UserRegistry, replay *NonceCache) (*SessionKeys, []byte, error) {
+	if len(packet) >= PQHandshakeMinLen {
+		return verifyPQHandshake(packet, serverPriv, pqPriv, reg, replay)
+	}
+	return verifyClassicHandshake(packet, serverPriv, reg, replay)
+}
+
+func verifyClassicHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *UserRegistry, replay *NonceCache) (*SessionKeys, []byte, error) {
 	minLen := EphPubSize + UserTagSize + NonceSize + chacha20poly1305.Overhead + 9
 	if len(packet) < minLen || len(packet) > 1024 {
 		return nil, nil, ErrInvalidPacket
@@ -440,68 +499,13 @@ func VerifyClientHandshake(packet []byte, serverPriv *ecdh.PrivateKey, reg *User
 	if err != nil {
 		return nil, nil, ErrAuthFailed
 	}
-
-	hsAEAD, err := chacha20poly1305.New(hsKey)
-	if err != nil {
-		return nil, nil, ErrAuthFailed
-	}
-
-	aad := packet[:EphPubSize+UserTagSize]
-	plain, err := hsAEAD.Open(nil, nonce[:], ct, aad)
-	if err != nil || len(plain) < 9 {
-		return nil, nil, ErrAuthFailed
-	}
-
-	tsSec := int64(binary.BigEndian.Uint64(plain[0:8]))
-	nowSec := time.Now().Unix()
-	diff := nowSec - tsSec
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > MaxClockSkewSec {
-		return nil, nil, ErrClockSkew
-	}
-
-	if !replay.CheckAndAdd(nonce, nowSec) {
-		return nil, nil, ErrReplay
-	}
-	if !matchedUser.Enabled {
-		return nil, nil, ErrUserDisabled
-	}
-	if matchedUser.ExpiresAt > 0 && nowSec > matchedUser.ExpiresAt {
-		return nil, nil, ErrUserExpired
-	}
-
-	c2sAEAD, err := chacha20poly1305.New(c2sKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	s2cAEAD, err := chacha20poly1305.New(s2cKey)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	// Формируем Ack: инвертируем первый байт nonce как ackNonce и шифруем случайный блок + serverTime
-	var ackNonce [NonceSize]byte
-	copy(ackNonce[:], nonce[:])
-	ackNonce[0] ^= 0xff
-
-	var padLenB [2]byte
-	_, _ = rand.Read(padLenB[:])
-	ackPadLen := 16 + int(binary.BigEndian.Uint16(padLenB[:])%497) // 16..512 байт случайного паддинга
-	ackPlain := make([]byte, 8+ackPadLen)
-	binary.BigEndian.PutUint64(ackPlain[0:8], uint64(nowSec))
-	_, _ = rand.Read(ackPlain[8:])
-	ackPacket := hsAEAD.Seal(nil, ackNonce[:], ackPlain, ephPubBytes)
-
-	return &SessionKeys{
-		UserName: matchedUser.Name,
-		C2S:      c2sAEAD,
-		S2C:      s2cAEAD,
-	}, ackPacket, nil
+	return finishHandshakeVerify(packet, ephPubBytes, nonce, ct, hsKey, c2sKey, s2cKey, matchedUser, replay)
 }
 
-func OpenServerAck(ackPacket, hsKey, c2sKey, s2cKey, ephPubBytes []byte, reqNonce [NonceSize]byte) (*SessionKeys, error) {
+// OpenServerAck расшифровывает ACK сервера и собирает сессионные ключи клиента.
+// Режим v3 клиент объявляет сам (его handshake всегда шифруется с v3-AAD-меткой;
+// на проводе метки нет — сервер определяет режим пробной расшифровкой).
+func OpenServerAck(ackPacket, hsKey, c2sKey, s2cKey, ephPubBytes []byte, reqNonce [NonceSize]byte, v3 bool) (*SessionKeys, error) {
 	hsAEAD, err := chacha20poly1305.New(hsKey)
 	if err != nil {
 		return nil, err
@@ -523,8 +527,11 @@ func OpenServerAck(ackPacket, hsKey, c2sKey, s2cKey, ephPubBytes []byte, reqNonc
 	if err != nil {
 		return nil, err
 	}
-	return &SessionKeys{
-		C2S: c2sAEAD,
-		S2C: s2cAEAD,
-	}, nil
+	return finishSessionKeys(&SessionKeys{
+		C2S:     c2sAEAD,
+		S2C:     s2cAEAD,
+		C2SRoot: append([]byte(nil), c2sKey...),
+		S2CRoot: append([]byte(nil), s2cKey...),
+		V3:      v3,
+	}), nil
 }
