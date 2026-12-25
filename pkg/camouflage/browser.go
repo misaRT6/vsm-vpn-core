@@ -794,7 +794,10 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 		NextProtos:         alpn,
 		// 0-RTT resumption (VSM v5): общий per-origin LRU-кэш сессий движка —
 		// повторные конны к тому же origin переиспользуют Session Tickets.
-		ClientSessionCache: e.tlsCache,
+		// PreferSkipResumptionOnNilExtension предотвращает панику uTLS на
+		// ClientHelloSpec без явного PreSharedKeyExtension.
+		ClientSessionCache:                 e.tlsCache,
+		PreferSkipResumptionOnNilExtension: true,
 	}
 	for _, opt := range opts {
 		opt(uCfg)

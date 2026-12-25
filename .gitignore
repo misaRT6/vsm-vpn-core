@@ -5,7 +5,10 @@ bin/
 
 # Секретные конфиги, ключи и TLS-сертификаты (НИКОГДА не коммитить в публичный репозиторий!)
 configs/server.json
+configs/server.json.wal
 configs/client.json
+configs/*.wal
+backups/
 configs/*.pem
 configs/*.key
 configs/*.crt
