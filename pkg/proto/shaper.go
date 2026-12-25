@@ -49,12 +49,34 @@ func ParseShaperProfile(s string) ShaperProfile {
 }
 
 const (
-	shaperCoalesceFlushBytes = 1200                    // накопили MTU-подобный объём — отдаём сразу
-	shaperInteractiveFrame   = 512                     // кадр меньше — признак интерактива
-	shaperInteractiveHold    = 1500 * time.Millisecond // авто-отключение буферизации
-	shaperBurstMin           = 128 << 10               // бёрст downlink 128 КБ
-	shaperBurstMax           = 512 << 10               // бёрст downlink 512 КБ
+	// DefaultMtuHint — MTU-подобный целевой размер чанка аплинка (VSM v5):
+	// под 4G/5G без IP-фрагментации. Диапазон клампинга [1200, 1500].
+	DefaultMtuHint = 1380
+	MtuHintMin     = 1200
+	MtuHintMax     = 1500
+	// shaperMtuOverhead — служебный запас на AEAD-таг (16) и обрамление кадра.
+	shaperMtuOverhead = 33
+
+	shaperInteractiveFrame = 512                     // кадр меньше — признак интерактива
+	shaperInteractiveHold  = 1500 * time.Millisecond // авто-отключение буферизации
+	shaperBurstMin         = 128 << 10               // бёрст downlink 128 КБ
+	shaperBurstMax         = 512 << 10               // бёрст downlink 512 КБ
 )
+
+// ClampMTU приводит mtuHint к допустимому диапазону [1200, 1500];
+// 0/не задано — DefaultMtuHint (1380).
+func ClampMTU(mtu int) int {
+	if mtu <= 0 {
+		return DefaultMtuHint
+	}
+	if mtu < MtuHintMin {
+		return MtuHintMin
+	}
+	if mtu > MtuHintMax {
+		return MtuHintMax
+	}
+	return mtu
+}
 
 // coalesceWindow — адаптивное окно слияния аплинка (случайное на каждый цикл):
 // 4–8 мс balanced, 8–12 мс stealth.
@@ -104,6 +126,9 @@ func shaperPadLen(rng *rand.ChaCha8, minPad, maxPad int) int {
 type shapedConn struct {
 	net.Conn
 	profile ShaperProfile
+	// flushBytes — порог слияния аплинка, выведенный из mtuHint:
+	// целевой размер TLS-записи без IP-фрагментации (mtu − overhead).
+	flushBytes int
 
 	mu          sync.Mutex
 	pending     []byte
@@ -121,15 +146,24 @@ type shapedConn struct {
 }
 
 // NewShapedConn оборачивает конн шейпером (для ShaperOff возвращает конн как есть).
+// MTU-хинт — DefaultMtuHint (1380).
 func NewShapedConn(conn net.Conn, profile ShaperProfile) net.Conn {
+	return NewShapedConnWithMTU(conn, profile, 0)
+}
+
+// NewShapedConnWithMTU — то же с адаптивным MTU-хинтом (VSM v5):
+// порог слияния аплинка = ClampMTU(mtuHint) − shaperMtuOverhead,
+// чтобы кадры AEAD+TLS ложились в MTU сотовой сети без IP-фрагментации.
+func NewShapedConnWithMTU(conn net.Conn, profile ShaperProfile, mtuHint int) net.Conn {
 	if profile == ShaperOff {
 		return conn
 	}
 	s := &shapedConn{
-		Conn:      conn,
-		profile:   profile,
-		flushWake: make(chan struct{}),
-		closeDone: make(chan struct{}),
+		Conn:       conn,
+		profile:    profile,
+		flushBytes: ClampMTU(mtuHint) - shaperMtuOverhead,
+		flushWake:  make(chan struct{}),
+		closeDone:  make(chan struct{}),
 	}
 	s.runFlusher()
 	return s
@@ -182,7 +216,7 @@ func (s *shapedConn) Write(p []byte) (int, error) {
 		// Есть неотправленный хвост — только дополнение в конец (порядок!).
 		s.pending = append(s.pending, p...)
 		total := len(s.pending)
-		flush := total >= shaperCoalesceFlushBytes || time.Since(s.pendingAt) >= s.coalesceWindow()
+		flush := total >= s.flushBytes || time.Since(s.pendingAt) >= s.coalesceWindow()
 		buf := s.pending
 		if flush {
 			s.pending = nil
@@ -196,7 +230,7 @@ func (s *shapedConn) Write(p []byte) (int, error) {
 		_, err := s.Conn.Write(buf)
 		return len(p), err
 	}
-	if s.profile != ShaperOff && len(p) < shaperCoalesceFlushBytes {
+	if s.profile != ShaperOff && len(p) < s.flushBytes {
 		now := time.Now()
 		if now.Sub(s.lastFlush) > s.coalesceWindow() {
 			// Одинокий интерактивный кадр после простоя — мгновенно (минимальный пинг).

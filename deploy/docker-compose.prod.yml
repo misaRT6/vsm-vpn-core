@@ -1,0 +1,42 @@
+# VSM v5 — production compose (Ubuntu/Debian).
+# Запуск: docker compose -f deploy/docker-compose.prod.yml up -d
+# Перед запуском: cp .env.example .env и заполните домен/пароли.
+
+services:
+  vsm-edge:
+    image: golang:1.23-alpine
+    container_name: vsm-edge
+    restart: unless-stopped
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: host          # производительность + BBR без NAT-двойной обработки
+    volumes:
+      - ../configs:/app/configs # server.json, certs/, backups/, audit.log
+    environment:
+      - VSM_CONFIG=/app/configs/server.json
+    # ulimit -n 524288 задаётся в deploy.sh (docker-compose не всегда прокидывает)
+    command: ["/app/vsm-edge", "-config", "/app/configs/server.json"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # Опционально: Grafana для /metrics (панель уже отдаёт Prometheus exposition).
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vsm-grafana
+    restart: unless-stopped
+    profiles: ["grafana"]       # docker compose --profile grafana up -d
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana-vsm-dashboard.json:/etc/grafana/provisioning/dashboards/vsm.json:ro
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+
+volumes:
+  grafana-data:

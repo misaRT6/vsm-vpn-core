@@ -195,12 +195,14 @@ func (e *BrowserEngine) newPresetRequest(ctx context.Context, method, fullURL, o
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", lang)
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
+	}
+	if e.fp.sendSecFetch {
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.Header.Set("Sec-Fetch-Mode", "cors")
 		req.Header.Set("Sec-Fetch-Dest", "empty")

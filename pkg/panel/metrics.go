@@ -91,6 +91,12 @@ func (p *Panel) MetricsExposition() string {
 	fmt.Fprintf(&b, "# TYPE vsm_ssrf_blocked_total counter\n")
 	fmt.Fprintf(&b, "vsm_ssrf_blocked_total %d\n", tel.SSRFBlocked)
 
+	fmt.Fprintf(&b, "# TYPE vsm_adblock_blocked_total counter\n")
+	fmt.Fprintf(&b, "vsm_adblock_blocked_total %d\n", tel.AdblockBlocked)
+
+	fmt.Fprintf(&b, "# TYPE vsm_iplimit_rejected_total counter\n")
+	fmt.Fprintf(&b, "vsm_iplimit_rejected_total %d\n", tel.IPLimitRejected)
+
 	fmt.Fprintf(&b, "# TYPE vsm_bytes_total counter\n")
 	fmt.Fprintf(&b, "vsm_bytes_total{direction=%q} %d\n", "tx", tel.TotalDnBytes) // сервер -> клиент
 	fmt.Fprintf(&b, "vsm_bytes_total{direction=%q} %d\n", "rx", tel.TotalUpBytes) // клиент -> сервер

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,12 @@ type Panel struct {
 	wal      *WALStore
 	certMgr  *DynamicCertManager
 	reloader func() error
+
+	// V5: аудит, кластер, алерты, бэкапы.
+	audit   *AuditLog
+	cluster *ClusterSync
+	alerter *Alerter
+	backups *BackupManager
 }
 
 // New создаёт контроллер веб-панели управления VSM (3x-ui style).
@@ -108,6 +115,19 @@ func New(edge *vsm.EdgeServer, configPath string) (*Panel, error) {
 
 	// Периодический сброс накопленного трафика в WAL (пакетная операция).
 	go p.runTrafficFlusher()
+
+	// V5: аудит, кластер, алерты, зашифрованные бэкапы.
+	audit, aerr := NewAuditLog(configPath)
+	if aerr != nil {
+		return nil, aerr
+	}
+	p.audit = audit
+	p.cluster = NewClusterSync(ClusterRole(cfg.Panel.ClusterRole), cfg.Panel.ClusterSecret, cfg.Panel.ClusterPeers)
+	p.alerter = NewAlerter(cfg.Panel.AlertWebhooks)
+	p.backups = NewBackupManager(configPath, cfg.Panel.BackupPassphrase, cfg.Panel.BackupIntervalHours, cfg.Panel.BackupTargets)
+	if p.backups.Enabled() {
+		go p.backups.RunScheduler(func() vsm.ServerConfig { return edge.Config() })
+	}
 	return p, nil
 }
 
@@ -221,6 +241,9 @@ func (p *Panel) Handler() http.Handler {
 	// Бэкап/восстановление и смена пароля
 	mux.HandleFunc("/api/backup", p.requireAuth(p.handleBackup))
 	mux.HandleFunc("/api/credentials", p.requireAuth(p.handleCredentials))
+
+	// V5: кластерный sync, аудит, бэкап/now, TOTP-настройки.
+	p.registerV5Routes(mux)
 
 	// Статика SPA
 	mux.Handle("/", p.staticFS)
@@ -372,6 +395,7 @@ func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
+		TOTP     string `json:"totp"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -381,8 +405,18 @@ func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if body.Username != cfg.Panel.Username || !VerifyPassword(body.Password, cfg.Panel.PasswordHash) {
 		p.limiter.RecordFail(ip)
 		p.edge.AddLog("SEC", "PANEL", ip, body.Username, "Failed panel login")
+		_ = p.audit.Record(body.Username, "login_fail", "", ip, "bad credentials")
 		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
+	}
+	// V5: 2FA TOTP (опционально) — после проверки пароля, окно ±1 шаг.
+	if cfg.Panel.TOTPEnabled && cfg.Panel.TOTPSecret != "" {
+		if !VerifyTOTP(cfg.Panel.TOTPSecret, body.TOTP, time.Now()) {
+			p.limiter.RecordFail(ip)
+			_ = p.audit.Record(body.Username, "login_fail", "", ip, "invalid TOTP code")
+			writeErr(w, http.StatusUnauthorized, "invalid or missing TOTP code")
+			return
+		}
 	}
 
 	p.limiter.RecordSuccess(ip)
@@ -401,6 +435,7 @@ func (p *Panel) handleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	p.edge.AddLog("INFO", "PANEL", ip, body.Username, "Admin signed in")
+	_ = p.audit.Record(body.Username, "login", "", ip, "panel login")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": body.Username})
 }
 
@@ -527,6 +562,23 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	if cd.H3Decoy {
 		q.Set("h3", "1")
 	}
+	// V5: новые параметры — старые клиенты их игнорируют (обратная совместимость).
+	if bp := strings.TrimSpace(cd.BrowserProfile); bp != "" && bp != "chrome133" {
+		q.Set("browserProfile", bp)
+	}
+	if cd.ECHEnabled {
+		q.Set("ech", "1")
+	}
+	// Domain fronting: &host=... — фронтовый Host/:authority (SNI остаётся на CDN).
+	if hh := strings.TrimSpace(cd.HostHeader); hh != "" {
+		q.Set("host", hh)
+	}
+	if cd.MtuHint > 0 && cd.MtuHint != 1380 {
+		q.Set("mtu", strconv.Itoa(cd.MtuHint))
+	}
+	if cd.BackgroundChaff {
+		q.Set("chaff", "1")
+	}
 	if cfg.Camouflage.Mode != "" && cfg.Camouflage.Mode != "streaming" {
 		q.Set("camoMode", cfg.Camouflage.Mode)
 	}
@@ -596,6 +648,11 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		XHTTPMode:       defaultStr(cd.XHTTPMode, "stream-one"),
 		PQPublicKey:     cd.PQPublicKey,
 		ShaperProfile:   defaultStr(cd.ShaperProfile, "balanced"),
+		// V5: браузерный профиль, ECH, domain fronting, MTU-хинт и chaff.
+		BrowserProfile:  cd.BrowserProfile,
+		HostHeader:      strings.TrimSpace(cd.HostHeader),
+		MtuHint:         cd.MtuHint,
+		BackgroundChaff: cd.BackgroundChaff,
 		// V4: пресет камуфляжа и HTTP/3 decoy экспортируются в client.json.
 		CamouflagePresetFile: cd.CamouflagePresetFile,
 		H3Decoy:              cd.H3Decoy,
@@ -606,14 +663,26 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 			EdgeIP:               cd.EdgeIP,
 			DoHServer:            doh,
 			HandshakeTimeoutSec:  35,
-			UserAgent:            camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint),
+			UserAgent:            userAgentFor(cd),
 			UTLSFingerprint:      defaultStr(cd.UTLSFingerprint, "chrome"),
+			BrowserProfile:       cd.BrowserProfile,
+			ECHEnabled:           cd.ECHEnabled,
+			HostHeader:           strings.TrimSpace(cd.HostHeader),
 			FallbackChannels:     []string{"general", "live", "news"},
 			TLSFragment:          frag,
 			EcoCache:             eco,
 			Profile:              prof,
 		},
 	}
+}
+
+// userAgentFor — UA, согласованный с отпечатком: при заданном browserProfile —
+// UA профиля, иначе legacy DefaultUAForFingerprint (v4 поведение).
+func userAgentFor(cd vsm.ClientProfileDefaults) string {
+	if ua := camouflage.DefaultUAForBrowserProfile(cd.BrowserProfile); ua != "" {
+		return ua
+	}
+	return camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint)
 }
 
 // packetDownlinkMaxSecFor — рекомендуемый интервал ротации GET под выбранный режим:
@@ -699,7 +768,10 @@ func (p *Panel) handleUsers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.edge.AddLog("INFO", "PANEL", reqIP(r), req.Name, "Created VPN client")
+		_ = p.audit.Record(cfgUsername(p), "user_add", req.Name, reqIP(r), "")
 		writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "user": req})
+		// V5: master пушит дельту на edge-узлы (если кластер включён).
+		p.pushClusterDelta([]proto.UserConfig{req}, nil)
 
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -717,6 +789,15 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 	action := ""
 	if len(parts) > 1 {
 		action = parts[1]
+	}
+
+	// V5 анти-слив: сброс привязок устройств (HWID) пользователя.
+	if action == "devices" && len(parts) > 2 && parts[2] == "reset" && r.Method == http.MethodPost {
+		p.edge.ResetDevices(name)
+		_ = p.audit.Record(cfgUsername(p), "devices_reset", name, reqIP(r), "")
+		p.edge.AddLog("WARN", "PANEL", reqIP(r), name, "Reset device (HWID) bindings")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
 	}
 
 	if action == "reset" && r.Method == http.MethodPost {
@@ -822,7 +903,10 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.edge.AddLog("INFO", "PANEL", reqIP(r), existing.Name, "Updated VPN client")
+		_ = p.audit.Record(cfgUsername(p), "user_update", existing.Name, reqIP(r), "")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": existing})
+		// V5: master пушит дельту на edge-узлы.
+		p.pushClusterDelta([]proto.UserConfig{existing}, nil)
 
 	case http.MethodDelete:
 		// V4 WAL-путь: O(1) удаление + мгновенный kick сессий.
@@ -831,7 +915,10 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.edge.AddLog("WARN", "PANEL", reqIP(r), name, "Deleted VPN client")
+		_ = p.audit.Record(cfgUsername(p), "user_delete", name, reqIP(r), "")
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		// V5: master пушит удаление на edge-узлы.
+		p.pushClusterDelta(nil, []string{name})
 
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -993,7 +1080,25 @@ func (p *Panel) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
+	_ = p.audit.Record(cfgUsername(p), "kick", id, reqIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// pushClusterDelta — master пушит дельту пользователей на edge-узлы (фоном,
+// сбой узла — алерт, но API панели не блокируется).
+func (p *Panel) pushClusterDelta(users []proto.UserConfig, deleted []string) {
+	if p.cluster == nil || p.cluster.Role() != ClusterMaster {
+		return
+	}
+	d := &ClusterDelta{Users: users, Deleted: deleted}
+	go func() {
+		_, failed := p.cluster.PushDelta(d)
+		if len(failed) > 0 {
+			_ = p.audit.Record("cluster", "cluster_sync_fail", strings.Join(failed, ","), "", "edge nodes did not accept delta")
+			p.alerter.Send("cluster_sync_fail", "VSM: cluster sync failed",
+				"Edge nodes did not accept delta: "+strings.Join(failed, ", "))
+		}
+	}()
 }
 
 func (p *Panel) handleUsersBulk(w http.ResponseWriter, r *http.Request) {
@@ -1415,6 +1520,17 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 		if u.SubToken != "" && subtle.ConstantTimeCompare([]byte(u.SubToken), tokBytes) == 1 {
 			if u.Enabled != nil && !*u.Enabled {
 				http.Error(w, "subscription disabled", http.StatusForbidden)
+				return
+			}
+			// V5 анти-слив: лимит устройств (HWID) — ?hwid= или X-Device-ID;
+			// сверх maxDevices — 403 (пустой hwid — устройство не учитывается).
+			hwid := strings.TrimSpace(r.URL.Query().Get("hwid"))
+			if hwid == "" {
+				hwid = strings.TrimSpace(r.Header.Get("X-Device-ID"))
+			}
+			if !p.edge.BindDevice(u.Name, hwid) {
+				_ = p.audit.Record("sub", "device_limit", u.Name, reqIP(r), "hwid="+vsm.NormalizeHWID(hwid))
+				http.Error(w, "device limit reached", http.StatusForbidden)
 				return
 			}
 			uri := p.buildUserVSMURI(cfg, u, r)

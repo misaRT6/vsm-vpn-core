@@ -49,6 +49,18 @@ type ClientConfig struct {
 	// H3Decoy — режим http3Decoy: часть decoy-запросов по QUIC/HTTP3,
 	// при резке UDP/443 — кэш запрета на 10 минут и чистый H2 fhttp.
 	H3Decoy bool `json:"h3Decoy,omitempty"`
+	// BrowserProfile — согласованный браузерный отпечаток (VSM v5):
+	// chrome133 (default) | firefox135 | safari18 | random (фиксируется на сессию).
+	BrowserProfile string `json:"browserProfile,omitempty"`
+	// HostHeader — домен для HTTP Host/:authority, отличный от SNI/BaseURL
+	// (domain fronting, VSM v5). TLS SNI остаётся на CDN-домене.
+	HostHeader string `json:"hostHeader,omitempty"`
+	// MtuHint — MTU-подобный целевой размер чанка аплинка (VSM v5):
+	// default 1380, клампится в [1200, 1500] — под 4G/5G без IP-фрагментации.
+	MtuHint int `json:"mtuHint,omitempty"`
+	// BackgroundChaff — фоновые decoy-GET мелких ассетов в простое > 45–120 c
+	// (VSM v5, default false).
+	BackgroundChaff bool `json:"backgroundChaff,omitempty"`
 }
 
 type ClientStats struct {
@@ -77,6 +89,7 @@ type Client struct {
 	slots          []*poolSlot
 	curVisit       *camouflage.SessionContext
 	vpnBytes       atomic.Int64
+	chaffClock     camouflage.ActivityClock // часы простоя для backgroundChaff
 	rrCounter      atomic.Uint64
 	scalingUp      atomic.Bool
 	xhttpDisabled  atomic.Bool
@@ -111,6 +124,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	if cfg.H3Decoy {
 		cfg.Camouflage.HTTP3Decoy = true
+	}
+	// VSM v5: domain fronting, MTU-хинт и фоновый chaff переносятся в движок декоя/шейпер.
+	if cfg.HostHeader != "" {
+		cfg.Camouflage.HostHeader = strings.TrimSpace(cfg.HostHeader)
+	}
+	if cfg.BrowserProfile != "" && cfg.Camouflage.BrowserProfile == "" {
+		cfg.Camouflage.BrowserProfile = cfg.BrowserProfile
 	}
 	br, err := camouflage.NewBrowserEngine(cfg.Camouflage)
 	if err != nil {
@@ -157,8 +177,9 @@ func (c *Client) wrapYamuxClient(aeadConn net.Conn) (*poolSlot, error) {
 
 	// Adaptive ML-DPI shaper (coalescing аплинка + burst-shaping даунлинка)
 	// поверх AEAD-конна, под yamux — общий слой для всех трёх транспортов.
+	// VSM v5: порог слияния адаптируется под mtuHint (4G/5G, без IP-фрагментации).
 	if prof := proto.ParseShaperProfile(c.cfg.ShaperProfile); prof != proto.ShaperOff {
-		aeadConn = proto.NewShapedConn(aeadConn, prof)
+		aeadConn = proto.NewShapedConnWithMTU(aeadConn, prof, c.cfg.MtuHint)
 	}
 
 	ymSess, err := yamux.Client(aeadConn, ymCfg)
@@ -394,6 +415,13 @@ func (c *Client) Start(parentCtx context.Context) error {
 
 	go c.maintainPool(runCtx)
 	go c.browser.RunEcoCache(runCtx, c.getVisit, &c.vpnBytes)
+	// VSM v5: фоновый decoy-chaff в простое (default false) — часы простоя
+	// двигает OpenTargetStream на каждом потоке пользователя. Базовый Ping
+	// фиксирует старт сессии: idle считается от последней активности.
+	if c.cfg.BackgroundChaff {
+		c.chaffClock.Ping()
+		go camouflage.RunChaff(runCtx, c.browser, &c.chaffClock, c.getVisit)
+	}
 	return nil
 }
 
@@ -718,6 +746,8 @@ func (c *Client) maybeScalePool(activeSlotCount int, minLoad int) {
 
 // OpenTargetStream открывает TCP или UDP поток через наименее нагруженный слот пула.
 func (c *Client) OpenTargetStream(cmd byte, host string, port uint16) (net.Conn, error) {
+	// Часы простоя для chaff: любой пользовательский поток — активность.
+	c.chaffClock.Ping()
 	if c.closed.Load() {
 		return nil, net.ErrClosed
 	}

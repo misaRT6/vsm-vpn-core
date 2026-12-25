@@ -107,6 +107,20 @@ type Config struct {
 	// FallbackBaseURLs — резервные CDN-домены (Multi-CDN). При падении/блокировке
 	// текущего CDN клиент переключается на первый живой из списка.
 	FallbackBaseURLs []string `json:"fallbackBaseUrls,omitempty"`
+	// BrowserProfile — согласованный браузерный отпечаток VSM v5:
+	// "chrome133" (default) | "firefox135" | "safari18" | "random".
+	// random фиксирует один профиль на всю сессию клиента.
+	BrowserProfile string `json:"browserProfile,omitempty"`
+	// ECHEnabled — Encrypted ClientHello (VSM v5): ECHConfigList резолвится
+	// через DoH (RR type 65) и передаётся в uTLS handshake; при отсутствии
+	// ECH у сервера — мгновенный фоллбэк на обычный ClientHello.
+	ECHEnabled bool `json:"echEnabled,omitempty"`
+	// HostHeader — домен для HTTP Host/:authority, отличного от SNI/BaseURL
+	// (domain fronting через CDN). TLS SNI всегда остаётся на базовом домене.
+	HostHeader string `json:"hostHeader,omitempty"`
+	// BackgroundChaff — фоновые decoy-GET мелких ассетов в простое > 45–120 c
+	// (VSM v5), чтобы idle-туннель не выглядел мёртвым соединением.
+	BackgroundChaff bool `json:"backgroundChaff,omitempty"`
 	// PacketDownlinkMaxSec — верхняя граница интервала ротации downlink-GET
 	// packet-up (сек). Фактический интервал случаен в [45, max], по умолчанию
 	// 45–55 с под 60s origin timeout Яндекс CDN / CDNvideo / cdnnow!, до 90 с
@@ -305,8 +319,20 @@ func (ep *cdnEndpoint) available(nowSec int64) bool {
 type BrowserEngine struct {
 	cfg Config
 
+	// fp — согласованный браузерный профиль (VSM v5), фиксируется один раз
+	// при создании движка: при random не меняется до конца сессии клиента.
+	fp *browserProfileSpec
+	// randomizedHello — legacy-режим utlsFingerprint "random" (HelloRandomizedALPN);
+	// сохраняет поведение v2–v4 конфигов без browserProfile.
+	randomizedHello bool
+
 	// Внешний JSON-пресет камуфляжа (VSM v4); nil = встроенный профиль.
 	preset *CamouflagePreset
+
+	// VSM v5: per-origin кэш TLS-сессий (0-RTT resumption, LRU 64)
+	// и состояние ECH (ECHConfigList с TTL + кэш отказов).
+	tlsCache *tlsSessionCache
+	ech      *echState
 
 	// HTTP/3 (QUIC) декой-менеджер; nil = режим отключён.
 	h3 *h3Manager
@@ -440,7 +466,8 @@ func (e *BrowserEngine) ProbeHealth(ctx context.Context) error {
 var errFallbackH1 = errors.New("server negotiated http/1.1")
 
 type fhttp2Adapter struct {
-	tr *fhttp2.Transport
+	tr          *fhttp2.Transport
+	headerOrder []string // nil = порядок fhttp по умолчанию (chrome133 legacy)
 }
 
 func (a *fhttp2Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -456,6 +483,9 @@ func (a *fhttp2Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
 		cp := make([]string, len(vals))
 		copy(cp, vals)
 		freq.Header[k] = cp
+	}
+	if len(a.headerOrder) > 0 {
+		freq.Header[fhttp.HeaderOrderKey] = append([]string(nil), a.headerOrder...)
 	}
 	fresp, err := a.tr.RoundTrip(freq)
 	if err != nil {
@@ -512,8 +542,16 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("baseUrl is required")
 	}
+	// Профиль браузера фиксируется на всю сессию (random — один случайный из трёх);
+	// резолвим ДО копирования конфига в движок, чтобы UA профиля попал в cfg.
+	fp := resolveBrowserProfile(cfg.BrowserProfile, cfg.UTLSFingerprint)
+	randomizedHello := normalizeProfileName(cfg.BrowserProfile) == "" &&
+		func() bool {
+			fp := strings.ToLower(strings.TrimSpace(cfg.UTLSFingerprint))
+			return fp == "random" || fp == "randomized"
+		}()
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = DefaultUAForFingerprint(cfg.UTLSFingerprint)
+		cfg.UserAgent = fp.userAgent
 	}
 	if cfg.HandshakeTimeoutSec <= 0 {
 		cfg.HandshakeTimeoutSec = 45
@@ -523,7 +561,9 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	}
 
 	eng := &BrowserEngine{
-		cfg: cfg,
+		cfg:             cfg,
+		fp:              fp,
+		randomizedHello: randomizedHello,
 	}
 	// Пул CDN-эндпоинтов: основной baseURL + резервные fallbackBaseUrls
 	// (дубликаты и пустые строки отбрасываются).
@@ -564,27 +604,16 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 			return conn, nil
 		},
 	}
-	// Анти-DPI: приводим первые HTTP/2 кадры (SETTINGS + WINDOW_UPDATE) и порядок псевдозаголовков
-	// к Akamai-отпечатку Chrome 133: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
-	if eng.isChromiumFP() {
-		rawH2Tr.Settings = map[fhttp2.SettingID]uint32{
-			fhttp2.SettingHeaderTableSize:   65536,
-			fhttp2.SettingEnablePush:        0,
-			fhttp2.SettingInitialWindowSize: 6291456,
-			fhttp2.SettingMaxHeaderListSize: 262144,
-		}
-		rawH2Tr.SettingsOrder = []fhttp2.SettingID{
-			fhttp2.SettingHeaderTableSize,
-			fhttp2.SettingEnablePush,
-			fhttp2.SettingInitialWindowSize,
-			fhttp2.SettingMaxHeaderListSize,
-		}
-		rawH2Tr.ConnectionFlow = 15663105
-		rawH2Tr.HeaderTableSize = 65536
-		rawH2Tr.InitialWindowSize = 6291456
-		rawH2Tr.PseudoHeaderOrder = []string{":method", ":authority", ":scheme", ":path"}
-	}
-	h2Tr := &fhttp2Adapter{tr: rawH2Tr}
+	// Анти-DPI: приводим первые HTTP/2 кадры (SETTINGS + WINDOW_UPDATE) и порядок
+	// псевдозаголовков к Akamai-отпечатку выбранного профиля. Для chrome133 — те же
+	// значения, что и в v4: 1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p.
+	rawH2Tr.Settings = eng.fp.h2Settings
+	rawH2Tr.SettingsOrder = eng.fp.h2SettingsOrder
+	rawH2Tr.ConnectionFlow = eng.fp.connectionFlow
+	rawH2Tr.HeaderTableSize = eng.fp.h2Settings[fhttp2.SettingHeaderTableSize]
+	rawH2Tr.InitialWindowSize = eng.fp.h2Settings[fhttp2.SettingInitialWindowSize]
+	rawH2Tr.PseudoHeaderOrder = eng.fp.pseudoHeaderOrder
+	h2Tr := &fhttp2Adapter{tr: rawH2Tr, headerOrder: eng.fp.headerOrder}
 
 	h1Tr := &http.Transport{
 		MaxIdleConns:        16,
@@ -596,7 +625,7 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 			if err != nil {
 				host = eng.base().Hostname()
 			}
-			return eng.dialUTLS(ctx, host, addr, []string{"http/1.1"})
+			return eng.dialTLSFront(ctx, host, addr, []string{"http/1.1"})
 		},
 	}
 
@@ -634,6 +663,12 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 	// Внешний JSON-пресет камуфляжа: валиден — движок Марковского обхода,
 	// бит/отсутствует — мягкий фоллбэк на встроенный профиль.
 	eng.preset = LoadPresetForClient(cfg.PresetInline, cfg.PresetFile)
+
+	// VSM v5: per-origin кэш TLS-сессий (0-RTT resumption) и состояние ECH.
+	eng.tlsCache = newTLSSessionCache(tlsSessionCacheCapacity)
+	if cfg.ECHEnabled {
+		eng.ech = &echState{}
+	}
 
 	// HTTP/3 (QUIC) декой: менеджер создаётся только при включённом режиме.
 	if cfg.HTTP3Decoy {
@@ -735,29 +770,15 @@ func (e *BrowserEngine) dialRawTCP(ctx context.Context, network, addr string) (n
 	return conn, nil
 }
 
-func selectUTLSHelloID(fp string) utls.ClientHelloID {
-	switch strings.ToLower(strings.TrimSpace(fp)) {
-	case "firefox":
-		return utls.HelloFirefox_Auto
-	case "safari":
-		return utls.HelloSafari_Auto
-	case "edge":
-		return utls.HelloEdge_Auto
-	case "ios":
-		return utls.HelloIOS_Auto
-	case "random", "randomized":
-		return utls.HelloRandomizedALPN
-	default:
-		return utls.HelloChrome_Auto
+// ActiveProfileName — имя зафиксированного браузерного профиля (телеметрия/тесты).
+func (e *BrowserEngine) ActiveProfileName() string {
+	if e.fp == nil {
+		return ""
 	}
+	return e.fp.name
 }
 
-func (e *BrowserEngine) isChromiumFP() bool {
-	fp := strings.ToLower(strings.TrimSpace(e.cfg.UTLSFingerprint))
-	return fp == "" || fp == "chrome" || fp == "edge" || fp == "random" || fp == "randomized"
-}
-
-func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr string, alpn []string) (net.Conn, error) {
+func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr string, alpn []string, opts ...dialOpt) (net.Conn, error) {
 	rawConn, err := e.dialRawTCP(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -767,14 +788,26 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 		rawConn = &fragConn{Conn: rawConn, cfg: e.cfg.TLSFragment, serverName: serverName}
 	}
 
-	helloID := selectUTLSHelloID(e.cfg.UTLSFingerprint)
+	uCfg := &utls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: e.cfg.InsecureSkipVerify,
+		NextProtos:         alpn,
+		// 0-RTT resumption (VSM v5): общий per-origin LRU-кэш сессий движка —
+		// повторные конны к тому же origin переиспользуют Session Tickets.
+		ClientSessionCache: e.tlsCache,
+	}
+	for _, opt := range opts {
+		opt(uCfg)
+	}
+
+	helloID := e.fp.helloID
+	if e.randomizedHello {
+		// Legacy utlsFingerprint "random" (v2–v4): полностью рандомизированный hello.
+		helloID = utls.HelloRandomizedALPN
+	}
 	var uConn *utls.UConn
 	if helloID == utls.HelloRandomizedALPN {
-		uConn = utls.UClient(rawConn, &utls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: e.cfg.InsecureSkipVerify,
-			NextProtos:         alpn,
-		}, helloID)
+		uConn = utls.UClient(rawConn, uCfg, helloID)
 	} else {
 		spec, err := utls.UTLSIdToSpec(helloID)
 		if err != nil {
@@ -786,11 +819,7 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 				alpnExt.AlpnProtocols = alpn
 			}
 		}
-		uConn = utls.UClient(rawConn, &utls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: e.cfg.InsecureSkipVerify,
-			NextProtos:         alpn,
-		}, utls.HelloCustom)
+		uConn = utls.UClient(rawConn, uCfg, utls.HelloCustom)
 		if err := uConn.ApplyPreset(&spec); err != nil {
 			_ = rawConn.Close()
 			return nil, err
@@ -808,7 +837,8 @@ func (e *BrowserEngine) dialHTTPS(ctx context.Context, network, addr string) (ne
 	if err != nil {
 		host = e.base().Hostname()
 	}
-	return e.dialUTLS(ctx, host, addr, []string{"h2", "http/1.1"})
+	// ECH-режим (VSM v5): ECHConfigList через DoH + мгновенный plain-фоллбэк.
+	return e.dialTLSFront(ctx, host, addr, []string{"h2", "http/1.1"})
 }
 
 // maybeDecoyH3 — попытка выполнить GET-декой по QUIC/HTTP3 (режим http3Decoy).
@@ -841,17 +871,19 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 		lang = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept", e.fp.accept)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", lang)
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 	}
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	req.Header.Set("Sec-Fetch-Mode", "cors")
-	req.Header.Set("Sec-Fetch-Dest", "empty")
+	if e.fp.sendSecFetch {
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+	}
 	for k, v := range e.cfg.Profile.CustomHeaders {
 		if k != "" && !strings.HasPrefix(strings.ToLower(k), "x-vpn") {
 			req.Header.Set(k, v)
@@ -860,6 +892,7 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
+	e.applyHostHeader(req)
 	if h3resp, ok := e.maybeDecoyH3(req); ok {
 		defer h3resp.Body.Close()
 		body, err := readDecodedBody(h3resp, 4*1024*1024)
@@ -917,24 +950,28 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 		lang = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept", e.fp.htmlAccept)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", lang)
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 	}
-	if referer == "" {
-		req.Header.Set("Sec-Fetch-Site", "none")
-	} else {
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if e.fp.sendSecFetch {
+		if referer == "" {
+			req.Header.Set("Sec-Fetch-Site", "none")
+		} else {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Referer", referer)
+		}
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-User", "?1")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		req.Header.Set("Upgrade-Insecure-Requests", "1")
+	} else if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
-	req.Header.Set("Sec-Fetch-Mode", "navigate")
-	req.Header.Set("Sec-Fetch-User", "?1")
-	req.Header.Set("Sec-Fetch-Dest", "document")
-	req.Header.Set("Upgrade-Insecure-Requests", "1")
 	for k, v := range e.cfg.Profile.CustomHeaders {
 		if k != "" && !strings.HasPrefix(strings.ToLower(k), "x-vpn") {
 			req.Header.Set(k, v)
@@ -1347,8 +1384,9 @@ func (e *BrowserEngine) DialWSS(ctx context.Context, sess *SessionContext) (*web
 			if err != nil {
 				host = e.base().Hostname()
 			}
-			// Chrome WebSocket Upgrade всегда использует ALPN http/1.1 поверх TLS
-			return e.dialUTLS(c, host, addr, []string{"http/1.1"})
+			// Chrome WebSocket Upgrade всегда использует ALPN http/1.1 поверх TLS;
+			// TLS-слот общий с браузером — тоже через ECH-обёртку (dialTLSFront).
+			return e.dialTLSFront(c, host, addr, []string{"http/1.1"})
 		},
 	}
 
@@ -1398,7 +1436,7 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 		return nil, err
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.base().String())
+	req.Header.Set("Origin", e.originFor())
 	if sess != nil && sess.Referer != "" {
 		req.Header.Set("Referer", sess.Referer)
 	} else {
@@ -1406,11 +1444,11 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
 	req.Header.Set("Cache-Control", "no-cache")
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -1422,6 +1460,7 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 			req.Header.Set(k, v)
 		}
 	}
+	e.applyHostHeader(req)
 
 	resp, err := e.xhttpClient.Do(req)
 	if err != nil {
@@ -1461,15 +1500,15 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wire)), nil }
 	req.ContentLength = int64(len(wire))
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.base().String())
+	req.Header.Set("Origin", e.originFor())
 	req.Header.Set("Referer", e.refererFor(sess))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
 	req.Header.Set("Cache-Control", "no-cache")
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -1481,6 +1520,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 			req.Header.Set(k, v)
 		}
 	}
+	e.applyHostHeader(req)
 
 	resp, err := e.xhttpClient.Do(req)
 	if err != nil {
@@ -1519,14 +1559,14 @@ func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sid
 		return nil, err
 	}
 	req.Header.Set("User-Agent", e.cfg.UserAgent)
-	req.Header.Set("Origin", e.base().String())
+	req.Header.Set("Origin", e.originFor())
 	req.Header.Set("Referer", e.refererFor(sess))
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Encoding", ChromeAcceptEncoding)
+	req.Header.Set("Accept-Encoding", e.fp.acceptEncoding)
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
 	req.Header.Set("Cache-Control", "no-cache")
-	if e.isChromiumFP() {
-		req.Header.Set("Sec-CH-UA", ChromeSecCHUA)
+	if e.fp.secCHUA != "" {
+		req.Header.Set("Sec-CH-UA", e.fp.secCHUA)
 		req.Header.Set("Sec-CH-UA-Mobile", "?0")
 		req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -1538,6 +1578,7 @@ func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sid
 			req.Header.Set(k, v)
 		}
 	}
+	e.applyHostHeader(req)
 
 	// Строго h2-клиент без общего Timeout: GET живёт 75–90 c.
 	resp, err := e.xhttpClient.Do(req)
@@ -1560,6 +1601,27 @@ func (e *BrowserEngine) refererFor(sess *SessionContext) string {
 		return sess.Referer
 	}
 	return e.base().String() + "/"
+}
+
+// originFor — Origin, согласованный с Host-заголовком: при domain fronting
+// браузер видит фронтовый домен, а не SNI-домен CDN.
+func (e *BrowserEngine) originFor() string {
+	if e.cfg.HostHeader != "" {
+		scheme := "https"
+		if e.base() != nil && e.base().Scheme == "http" {
+			scheme = "http"
+		}
+		return scheme + "://" + e.cfg.HostHeader
+	}
+	return e.base().String()
+}
+
+// applyHostHeader — domain fronting (VSM v5): TLS SNI всегда на CDN-домене
+// (BaseURL), а HTTP Host/:authority — на hostHeader. Пустой hostHeader — no-op.
+func (e *BrowserEngine) applyHostHeader(req *http.Request) {
+	if h := strings.TrimSpace(e.cfg.HostHeader); h != "" {
+		req.Host = h
+	}
 }
 
 // RunEcoCache фоново догружает превью и .ts сегменты в рамках заданного % бюджета от VPN-трафика.

@@ -694,6 +694,13 @@ func startListener(ctx context.Context, addr string, acceptFn func(net.Conn)) er
 }
 
 func main() {
+	// Subcommands (VSM v5): `vsm-client probe ...` — диагностика CDN;
+	// без subcommand — штатный режим SOCKS5/HTTP-прокси.
+	if len(os.Args) > 1 && os.Args[1] == "probe" {
+		runProbe(os.Args[2:])
+		return
+	}
+
 	cfgPath := flag.String("config", "client.json", "Path to client config JSON")
 	flag.Parse()
 

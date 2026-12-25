@@ -55,6 +55,7 @@ const (
 	admitUserDisabled
 	admitGlobalLimit
 	admitDraining
+	admitIPLimit
 )
 
 // admitSession атомарно проверяет лимиты и резервирует слот сессии.
@@ -74,6 +75,19 @@ func (s *EdgeServer) admitSession(id, user, ip, logKind string, initialClose fun
 	uc := s.getOrCreateUserCounters(user)
 	uc.lastSeen.Store(time.Now().Unix())
 	uc.lastIP.Store(ip)
+
+	// V5 анти-слив: лимит уникальных подсетей за скользящие 10 минут.
+	// Трекер читается под cfgMu.RLock: UpdateConfig (hot-reload) может
+	// параллельно заменить/обнулить его — прямой доступ был бы гонкой данных.
+	s.cfgMu.RLock()
+	tracker := s.ipTracker
+	s.cfgMu.RUnlock()
+	if tracker != nil && !tracker.Allow(user, ip, time.Now()) {
+		s.ipLimitReject.Add(1)
+		s.denyLog(transportKindFromLogKind(logKind), ip, user, admitIPLimit)
+		s.handshakesFail.Add(1)
+		return nil, admitIPLimit
+	}
 
 	v := &vsmSession{
 		s:           s,
@@ -299,6 +313,7 @@ func (s *EdgeServer) denyLog(transport string, ip, user string, deny admitDeny) 
 		admitUserDisabled: "User disabled or expired",
 		admitGlobalLimit:  "Global max sessions reached",
 		admitDraining:     "Server draining: new sessions rejected",
+		admitIPLimit:      "Unique subnets limit reached (anti-sharing)",
 	}[deny]
 	s.AddLog("WARN", "ACL", ip, user, fmt.Sprintf("%s: %s", transport, msg))
 }

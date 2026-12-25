@@ -311,7 +311,9 @@ func (s *EdgeServer) handlePacketUpPOST(
 		sysRestore()
 		return
 	}
-	ps.touch()
+	// ВАЖНО: touch() ТОЛЬКО после успешной AEAD-расшифровки. touch до аутентификации
+	// давал бы оракул keep-alive: зная sid (он открыт в пути URL), бот мог бы
+	// вечно продлевать чужую сессию неаутентифицированными POST, минуя reaper.
 
 	// Тело = [4B BE sealedLen][sealed]; отрезаем префикс длины перед OpenPacket.
 	if len(body) < 4+16 {
@@ -353,6 +355,11 @@ func (s *EdgeServer) handlePacketUpPOST(
 	if msgType == proto.PacketMsgClose {
 		ps.close()
 	}
+
+	// Активность сессии обновляется ТОЛЬКО здесь — после успешной AEAD-расшифровки.
+	// (touch до аутентификации давал бы неаутентифицированный keep-alive оракул:
+	// зная открытый sid из пути URL, бот вечно продлевал бы чужую сессию мимо reaper.)
+	ps.touch()
 
 	ps.reorder.Push(seq, data)
 	s.totalUpBytes.Add(int64(len(data)))
@@ -533,7 +540,8 @@ func (s *EdgeServer) handlePacketUpGET(
 		rp.ServeHTTP(w, r)
 		return
 	}
-	ps.touch()
+	// touch() ТОЛЬКО после проверки k-токена (AEAD-производного): touch до аутентификации
+	// давал бы оракул keep-alive для неаутентифицированных GET с известным sid.
 
 	q := r.URL.Query()
 	offset, _ := strconv.ParseUint(q.Get("o"), 10, 63)
@@ -545,6 +553,7 @@ func (s *EdgeServer) handlePacketUpGET(
 		s.servePacketDecoy(w, r, rp, nil)
 		return
 	}
+	ps.touch()
 
 	// Возобновлённый GET с offset=o доказывает, что клиент уже получил все кадры
 	// ниже offset — освобождаем их память сразу (Zero-Drop resumption).

@@ -62,3 +62,6 @@ func (s *EdgeServer) UserCount() int {
 	defer s.cfgMu.RUnlock()
 	return len(s.cfg.Users)
 }
+
+// Registry — доступ к реестру пользователей (панель/тесты: проверка дельт кластера).
+func (s *EdgeServer) Registry() *proto.UserRegistry { return s.userReg }

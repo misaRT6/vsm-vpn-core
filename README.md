@@ -9,7 +9,20 @@
 Главная фишка протокола — **маскировка под видео-сегменты и поведение обычного человека на сайте**.
 
 > [!WARNING]
-> **Дисклеймер:** это **чистый вайб-код**, написанный ради экспериментов и тестов. Автор **ни за что не отвечает** — используйте исключительно на свой страх и риск («AS IS»).
+> **Дисклеймер:** это **чистый вайб-код**, написанный ради экспериментов и тестов. Автор **ни за что не отвечает** — используйте исключительно на свой страх и риск («AS IS»). 
+
+---
+
+## Новое в VSM v5 (стелс-слой)
+
+- **ECH (Encrypted ClientHello) поверх DoH** (`"echEnabled": true`). Клиент резолвит DNS HTTPS-запись (RR type 65) через существующий uTLS DoH-клиент, парсит `ECHConfigList` (RFC 3597 / SVCB / wire) с TTL-кэшем и передаёт его в TLS handshake — **SNI шифруется целиком**. Если ECH у сервера нет или отклонён — мгновенный фоллбэк на обычный ClientHello (с той же SNI-фрагментацией), отказ кэшируется на 10 минут: реконнекты не платят двойной handshake.
+- **Multi-Browser Fingerprint Rotation** (`"browserProfile": "chrome133" | "firefox135" | "safari18" | "random"`). Каждый профиль согласован по всем слоям: uTLS ClientHello + HTTP/2 SETTINGS/CONNECTION_FLOW (Akamai) + User-Agent + Sec-CH-UA / Sec-Fetch / Accept-наборы + порядок заголовков. `random` фиксирует один профиль **на всю сессию клиента** — отпечаток не «скачет» внутри соединения. Старый `utlsFingerprint` продолжает работать (v2–v4 совместимость); Chrome 133 сохраняет точные значения v4.
+- **0-RTT TLS Session Resumption.** Per-origin LRU-кэш TLS-сессий (64 origin'а), общий для H2/H1/WSS-соединений: повторные конны к тому же CDN переиспользуют Session Tickets, как настоящий браузер, вместо полного ECDHE-handshake каждый раз.
+- **Domain Fronting** (`"hostHeader": "front.example.com"`). TLS SNI всегда остаётся на CDN-домене, а HTTP `Host`/`:authority` и Origin уходят на фронтовый домен. Экспортируется в `vsm://`-ссылку параметром `&host=`.
+- **Adaptive MTU Chunking** (`"mtuHint": 1380`, диапазон 1200–1500). Порог слияния аплинка адаптируется под MTU сотовой сети (4G/5G) — чанки ложатся в MTU без IP-фрагментации.
+- **Edge AdBlock / Anti-Tracker** (`"adblockEnabled": true` + опциональный `"adblockListFile"`). Встроенный базовый список трекеров + свои hosts/domains-списки; O(1)-проверка домена **до `net.Dial`** (без перебора списка, рассчитано на 60k+ пользователей), счётчик `vsm_adblock_blocked_total` в `/metrics`, hot-reload списка без перезапуска.
+- **Background Decoy Chaff** (`"backgroundChaff": true`, по умолчанию выключено). В простое дольше случайных 45–120 с (джиттер, анти-периодичность) клиент делает 1–2 лёгких GET мелких ассетов сайта-приманки в том же HTTP/2-соединении — idle-туннель больше не выглядит «мёртвым» соединением; при активном трафике chaff полностью глушится.
+- **CLI-диагностика CDN:** `vsm-client probe -config client.json` (или `probe -urls "https://cdn1,..." -count 3`) — RTT каждого CDN, поддержка H2 и анонс H3 (Alt-Svc), «утечки кэширования» (Age / X-Cache / CF-Cache-Status / Cache-Control), стабильность серии запросов (proxy для packet-up) и ранжированная таблица.
 
 ---
 
@@ -173,11 +186,11 @@ docker run -d --name vsm-edge --restart unless-stopped \
 ```text
 ├── cmd/
 │   ├── vsm-edge/        # Сервер + keygen + встроенная веб-панель
-│   └── vsm-client/      # CLI-клиент (SOCKS5 10808 + HTTP 10809)
+│   └── vsm-client/      # CLI-клиент (SOCKS5 10808 + HTTP 10809) + probe (диагностика CDN)
 ├── pkg/
-│   ├── proto/           # X25519 + ChaCha20-Poly1305, O(1) UserRegistry, NonceCache, AEADStreamConn (XHTTP) & AEADWSConn
-│   ├── camouflage/      # uTLS + HTTP/2 эмуляция браузера, HLS видео-сегменты, EcoCache, SNI-фрагментация, DoH
-│   ├── vsm/             # EdgeServer (XHTTP/H2 + WSS + Reverse-Proxy приманка), ACL/SSRF, Client Pool
+│   ├── proto/           # X25519 + ChaCha20-Poly1305, O(1) UserRegistry, NonceCache, AEADStreamConn (XHTTP) & AEADWSConn, MTU-адаптивный шейпер
+│   ├── camouflage/      # uTLS + HTTP/2 эмуляция браузера, HLS видео-сегменты, EcoCache, SNI-фрагментация, DoH, ECH, браузерные профили, 0-RTT resumption, chaff
+│   ├── vsm/             # EdgeServer (XHTTP/H2 + WSS + Reverse-Proxy приманка), ACL/SSRF + AdBlock, Client Pool
 │   └── panel/           # Встроенная веб-панель VSM Control
 ├── Dockerfile
 └── entrypoint.sh

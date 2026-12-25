@@ -41,6 +41,34 @@ type PanelSettings struct {
 	// MetricsToken — токен авторизации GET /metrics (Authorization: Bearer).
 	// Пусто — доступ только по cookie панели.
 	MetricsToken string `json:"metricsToken,omitempty"`
+	// VSM v5: 2FA TOTP (опционально). totpEnabled + base32-секрет;
+	// QR (otpauth://) показывается в настройках панели.
+	TOTPEnabled bool   `json:"totpEnabled,omitempty"`
+	TOTPSecret  string `json:"totpSecret,omitempty"`
+	// VSM v5: кластер — clusterRole: standalone|master|edge, clusterSecret,
+	// clusterPeers (URL баз edge-узлов для master).
+	ClusterRole   string   `json:"clusterRole,omitempty"`
+	ClusterSecret string   `json:"clusterSecret,omitempty"`
+	ClusterPeers  []string `json:"clusterPeers,omitempty"`
+	// VSM v5: webhook-алерты (telegram/discord/generic, cooldown 5 мин).
+	AlertWebhooks []AlertWebhook `json:"alertWebhooks,omitempty"`
+	// VSM v5: зашифрованные авто-бэкапы (AES-256-GCM, scrypt от passphrase).
+	BackupPassphrase    string         `json:"backupPassphrase,omitempty"`
+	BackupIntervalHours int            `json:"backupIntervalHours,omitempty"`
+	BackupTargets       []BackupTarget `json:"backupTargets,omitempty"`
+}
+
+// AlertWebhook — один webhook-канал алертов (telegram/discord/generic).
+type AlertWebhook struct {
+	Type string `json:"type"` // telegram | discord | generic
+	URL  string `json:"url"`
+}
+
+// BackupTarget — опциональная отправка зашифрованного бэкапа вовне
+// (telegram sendDocument или HTTP PUT на presigned S3 URL).
+type BackupTarget struct {
+	Kind string `json:"kind"` // "" | telegram | s3
+	URL  string `json:"url"`
 }
 
 type TransportTuning struct {
@@ -77,6 +105,13 @@ type ClientProfileDefaults struct {
 	CamouflagePresetFile string `json:"camouflagePresetFile,omitempty"`
 	// H3Decoy — включить HTTP/3 (QUIC) decoy в новых профилях (&h3=1, client.json).
 	H3Decoy bool `json:"h3Decoy,omitempty"`
+	// VSM v5: браузерный профиль (chrome133|firefox135|safari18|random),
+	// ECH, domain fronting (hostHeader), MTU-хинт и фоновый chaff.
+	BrowserProfile  string `json:"browserProfile,omitempty"`
+	ECHEnabled      bool   `json:"echEnabled,omitempty"`
+	HostHeader      string `json:"hostHeader,omitempty"`
+	MtuHint         int    `json:"mtuHint,omitempty"`
+	BackgroundChaff bool   `json:"backgroundChaff,omitempty"`
 	// FallbackBaseURLs — резервные CDN-домены для Multi-CDN failover.
 	FallbackBaseURLs []string                  `json:"fallbackBaseUrls,omitempty"`
 	TLSFragment      camouflage.TLSFragConfig  `json:"tlsFragment,omitempty"`
@@ -136,8 +171,19 @@ type ServerConfig struct {
 	// PQPrivateKey — seed ML-KEM-768 (base64url, crypto/mlkem) для PQ-гибридного
 	// handshake X25519+ML-KEM-768. Пусто — принимаются только классические v2.
 	// Сервер с настроенным ключом одновременно принимает v2 и PQ клиентов.
-	PQPrivateKey    string                 `json:"pqPrivateKey,omitempty"`
-	AllowPrivate    bool                   `json:"allowPrivate"`
+	PQPrivateKey string `json:"pqPrivateKey,omitempty"`
+	AllowPrivate bool   `json:"allowPrivate"`
+	// VSM v5: Edge AdBlock/Anti-Tracker — блокировка трекеров/рекламы до net.Dial.
+	AdblockEnabled  bool   `json:"adblockEnabled,omitempty"`
+	AdblockListFile string `json:"adblockListFile,omitempty"`
+	// VSM v5: анти-слив — лимит уникальных подсетей (/24 IPv4, /64 IPv6) за
+	// скользящие 10 минут на пользователя. 0 = лимит выключен.
+	MaxUniqueIPs int `json:"maxUniqueIPs,omitempty"`
+	// VSM v5: лимит устройств (HWID) на пользователя для /sub. 0 = выключен.
+	MaxDevices int `json:"maxDevices,omitempty"`
+	// VSM v5: server-side outbound routing — домены через SOCKS5-прокси
+	// (например, локальный WARP для геоблоков). SSRF-защита сохраняется.
+	OutboundRules   []OutboundRule         `json:"outboundRules,omitempty"`
 	BlockedDomains  []string               `json:"blockedDomains,omitempty"`
 	BlockedCIDRs    []string               `json:"blockedCidrs,omitempty"`
 	BlockedPorts    []uint16               `json:"blockedPorts,omitempty"`
@@ -201,6 +247,8 @@ type ServerTelemetry struct {
 	RekeysTotal       int64            `json:"rekeysTotal"`
 	UDPNATBindings    int              `json:"udpNatBindings"`
 	SSRFBlocked       int64            `json:"ssrfBlocked"`
+	AdblockBlocked    int64            `json:"adblockBlocked"`
+	IPLimitRejected   int64            `json:"ipLimitRejected"`
 	Draining          bool             `json:"draining"`
 	TransportSessions map[string]int64 `json:"transportSessions"` // ws | stream-one | packet-up
 }
@@ -357,6 +405,30 @@ func dialTargetTCP(host string, port uint16, allowPrivate bool, blockedDomains [
 	return conn, err
 }
 
+// dialTargetTCPWithOutbound — то же с учётом outbound-правил (VSM v5):
+// SSRF-проверка адресата выполняется как раньше, но соединение к проверенному
+// IP может уйти через SOCKS5-прокси (геоблоки, WARP). direct — прежний путь.
+func dialTargetTCPWithOutbound(ctx context.Context, r *outboundRouter, host string, port uint16, allowPrivate bool, blockedDomains []string, blockedCIDRs []*net.IPNet, blockedPorts []uint16) (net.Conn, error) {
+	if isPortBlocked(port, blockedPorts) {
+		return nil, fmt.Errorf("blocked port: %d", port)
+	}
+	ipStr, err := resolveSafeIP(ctx, host, allowPrivate, blockedDomains, blockedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	direct := func() (net.Conn, error) {
+		conn, err := net.DialTimeout("tcp", proto.JoinHostPort(ipStr, port), 10*time.Second)
+		if err == nil {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
+		}
+		return conn, err
+	}
+	conn, _, err := r.dialTarget(ctx, host, port, ipStr, direct)
+	return conn, err
+}
+
 func dialTargetUDP(host string, port uint16, allowPrivate bool, blockedDomains []string, blockedCIDRs []*net.IPNet, blockedPorts []uint16) (*net.UDPConn, error) {
 	if isPortBlocked(port, blockedPorts) {
 		return nil, fmt.Errorf("blocked port: %d", port)
@@ -459,6 +531,16 @@ type EdgeServer struct {
 	handshakesPQOK      atomic.Int64
 	handshakesReplay    atomic.Int64
 	draining            atomic.Bool
+
+	// V5-метрика: Edge AdBlock (vsm_adblock_blocked_total).
+	adblock        *adblockFilter
+	adblockBlocked atomic.Int64
+
+	// V5: анти-слив (лимит уникальных подсетей) и outbound-маршрутизация.
+	ipTracker     *ipLimitTracker
+	ipLimitReject atomic.Int64
+	outbound      *outboundRouter
+	devices       *deviceRegistry
 
 	userStatsMu sync.RWMutex
 	userStats   map[string]*userCounters
@@ -589,6 +671,24 @@ func NewEdgeServer(cfg ServerConfig) (*EdgeServer, error) {
 		logs:            make([]LogEntry, 0, 256),
 		stopSampler:     make(chan struct{}),
 	}
+	// Edge AdBlock (VSM v5): битый файл списка — ошибка запуска (не проглатываем).
+	if cfg.AdblockEnabled {
+		f, aerr := loadAdblockFilter(cfg.AdblockListFile)
+		if aerr != nil {
+			return nil, fmt.Errorf("adblockListFile: %w", aerr)
+		}
+		s.adblock = f
+	}
+	// V5: анти-слив и outbound-маршрутизация (битые правила — в лог, не в crash).
+	if cfg.MaxUniqueIPs > 0 {
+		s.ipTracker = newIPLimitTracker(cfg.MaxUniqueIPs)
+	}
+	if cfg.MaxDevices > 0 {
+		s.devices = newDeviceRegistry(cfg.MaxDevices)
+	}
+	s.outbound = compileOutboundRouter(cfg.OutboundRules, func(format string, args ...any) {
+		s.AddLog("WARN", "ACL", "", "", fmt.Sprintf(format, args...))
+	})
 	// Инициализируем уже накопленный трафик пользователей из конфига
 	for _, u := range cfg.Users {
 		uc := s.getOrCreateUserCounters(u.Name)
@@ -883,6 +983,8 @@ func (s *EdgeServer) Telemetry() ServerTelemetry {
 		RekeysTotal:       proto.RekeyEventsTotal(),
 		UDPNATBindings:    s.udpNAT.Size(),
 		SSRFBlocked:       s.SSRFBlockedTotal(),
+		AdblockBlocked:    s.AdblockBlockedTotal(),
+		IPLimitRejected:   s.ipLimitReject.Load(),
 		Draining:          s.IsDraining(),
 		TransportSessions: s.transportSessionCounts(),
 	}
@@ -938,6 +1040,35 @@ func (s *EdgeServer) UpdateConfig(next ServerConfig) error {
 	s.wsPathPrefix = wsPref
 	s.xhttpPathPrefix = xhttpPref
 	s.blockedNets = parseBlockedCIDRs(next.BlockedCIDRs)
+	// Edge AdBlock (VSM v5): hot-reload списка; ошибка файла не роняет reload —
+	// работает предыдущий фильтр, ошибка попадает в лог сервера.
+	if next.AdblockEnabled {
+		if f, aerr := loadAdblockFilter(next.AdblockListFile); aerr == nil {
+			s.adblock = f
+		} else {
+			s.AddLog("WARN", "ACL", "", "", fmt.Sprintf("adblock hot-reload failed, keeping previous list: %v", aerr))
+		}
+	} else {
+		s.adblock = nil
+	}
+	// V5: анти-слив и outbound-маршрутизация (hot-reload).
+	if next.MaxUniqueIPs > 0 {
+		if s.ipTracker == nil || s.ipTracker.max != next.MaxUniqueIPs {
+			s.ipTracker = newIPLimitTracker(next.MaxUniqueIPs)
+		}
+	} else {
+		s.ipTracker = nil
+	}
+	if next.MaxDevices > 0 {
+		if s.devices == nil || s.devices.max != next.MaxDevices {
+			s.devices = newDeviceRegistry(next.MaxDevices)
+		}
+	} else {
+		s.devices = nil
+	}
+	s.outbound = compileOutboundRouter(next.OutboundRules, func(format string, args ...any) {
+		s.AddLog("WARN", "ACL", "", "", fmt.Sprintf(format, args...))
+	})
 	s.cfgMu.Unlock()
 
 	// Отключаем активные сессии удалённых, выключенных или просроченных пользователей немедленно.
@@ -1266,7 +1397,17 @@ func (s *EdgeServer) handleYamuxStream(stream net.Conn, user string, acl aclSnap
 
 	switch cmd {
 	case proto.CmdTCP:
-		target, err := dialTargetTCP(host, port, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts)
+		// Edge AdBlock (VSM v5): блокировка трекера ДО net.Dial.
+		if s.adblockCheck(host) {
+			return
+		}
+		// V5: outbound-маршрутизация (SOCKS5 для геоблоков) с сохранённой SSRF-защитой.
+		// Роутер читается под cfgMu.RLock: UpdateConfig (hot-reload) может
+		// параллельно заменить его — прямой доступ был бы гонкой данных.
+		s.cfgMu.RLock()
+		router := s.outbound
+		s.cfgMu.RUnlock()
+		target, err := dialTargetTCPWithOutbound(context.Background(), router, host, port, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts)
 		if err != nil {
 			return
 		}
@@ -1277,6 +1418,10 @@ func (s *EdgeServer) handleYamuxStream(stream net.Conn, user string, acl aclSnap
 		// всех адресатов с SSRF-проверкой каждого и drop-tail устаревших датаграмм.
 		if host == udpFullConeHost && port == 0 {
 			s.handleUDPFullCone(stream, user, acl, nil)
+			return
+		}
+		// Edge AdBlock (VSM v5): legacy-UDP адресат тоже проверяется.
+		if s.adblockCheck(host) {
 			return
 		}
 		udpConn, err := dialTargetUDP(host, port, acl.allowPrivate, acl.blockedDomains, acl.blockedCIDRs, acl.blockedPorts)

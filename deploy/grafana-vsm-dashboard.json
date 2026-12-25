@@ -1,0 +1,75 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["vsm"],
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "VSM v5 — Edge Server",
+  "uid": "vsm-edge-v5",
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Активные сессии по транспортам",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "vsm_active_sessions", "legendFormat": "{{transport}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Трафик (байт/с)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
+      "targets": [
+        { "expr": "rate(vsm_bytes_total{direction=\"rx\"}[5m])", "legendFormat": "up (клиент->сервер)", "refId": "A" },
+        { "expr": "rate(vsm_bytes_total{direction=\"tx\"}[5m])", "legendFormat": "down (сервер->клиент)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Handshakes (rate 5m)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "rate(vsm_handshakes_total{mode=\"classic\",result=\"ok\"}[5m])", "legendFormat": "classic ok", "refId": "A" },
+        { "expr": "rate(vsm_handshakes_total{mode=\"pq\",result=\"ok\"}[5m])", "legendFormat": "pq ok", "refId": "B" },
+        { "expr": "rate(vsm_handshakes_total{mode=\"classic\",result=\"fail\"}[5m])", "legendFormat": "fail", "refId": "C" },
+        { "expr": "rate(vsm_handshakes_total{mode=\"classic\",result=\"replay\"}[5m])", "legendFormat": "replay", "refId": "D" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Активные пробы заблокированы (rate 5m)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "rate(vsm_active_probes_blocked_total[5m])", "legendFormat": "probes blocked", "refId": "A" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "AdBlock / IP-лимит / SSRF (rate 5m)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "rate(vsm_adblock_blocked_total[5m])", "legendFormat": "adblock", "refId": "A" },
+        { "expr": "rate(vsm_iplimit_rejected_total[5m])", "legendFormat": "ip-limit (анти-слив)", "refId": "B" },
+        { "expr": "rate(vsm_ssrf_blocked_total[5m])", "legendFormat": "ssrf", "refId": "C" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Re-keying и UDP NAT",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "expr": "rate(vsm_rekeys_total[5m])", "legendFormat": "rekeys/s", "refId": "A" },
+        { "expr": "vsm_udp_nat_bindings_active", "legendFormat": "udp nat bindings", "refId": "B" }
+      ]
+    }
+  ]
+}

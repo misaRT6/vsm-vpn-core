@@ -489,6 +489,21 @@ func BuildClientHandshake(serverPub *ecdh.PublicKey, psk [32]byte, userID [8]byt
 	return packet, c2sKey, s2cKey, hsKey, nonce, nil
 }
 
+// DebugUserIDMask — тестовый доступ к deriveUserIDMask (диагностика handshake).
+func DebugUserIDMask(shared, ephPub, nonce []byte) [UserTagSize]byte {
+	return deriveUserIDMask(shared, ephPub, nonce)
+}
+
+// DebugMaskUserID — тестовый доступ к maskUserID (диагностика handshake).
+func DebugMaskUserID(tag [UserTagSize]byte, mask [UserTagSize]byte) [8]byte {
+	return maskUserID(tag, mask)
+}
+
+// DebugDeriveKeys — тестовый доступ к deriveKeys (диагностика handshake).
+func DebugDeriveKeys(shared, psk, ephPub, nonce []byte) (hsKey, c2sKey, s2cKey []byte, err error) {
+	return deriveKeys(shared, psk, ephPub, nonce)
+}
+
 // VerifyClientHandshake проверяет первый бинарный пакет и возвращает сессионные AEAD и Ack-пакет.
 // Сервер одновременно принимает классические v2-пакеты (X25519) и PQ-гибридные
 // (X25519 + ML-KEM-768): различение строго по длине пакета и пробной расшифровке
