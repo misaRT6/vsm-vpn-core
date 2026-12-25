@@ -271,6 +271,7 @@ func (c *AEADWSConn) rekeySendLocked() error {
 	c.sendAEAD = newAEAD
 	c.sendSeq = 0
 	c.rekey.rotate(c.bytesSent.Load(), time.Now())
+	AddRekeyEvent()
 	return nil
 }
 

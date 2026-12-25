@@ -254,6 +254,45 @@ func main() {
 		}()
 	}
 
+	// V4: динамический TLS — tls.Config.GetCertificate резолвит сертификат на
+	// каждом handshake, поэтому перезагрузка не рвёт живые сессии.
+	certMgr, err := panel.NewDynamicCertManager(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		log.Fatalf("[vsm-edge] tls init: %v", err)
+	}
+	if panelCtrl != nil {
+		panelCtrl.SetCertManager(certMgr)
+	}
+
+	// V4: полная перезагрузка (конфиг с диска + TLS) — один путь для SIGHUP
+	// (unix build-тег) и POST /api/reload панели. Живые сессии не разрываются.
+	doFullReload := func() error {
+		raw, rerr := os.ReadFile(*cfgPath)
+		if rerr != nil {
+			return fmt.Errorf("cannot read config %s: %w", *cfgPath, rerr)
+		}
+		var next vsm.ServerConfig
+		if jerr := json.Unmarshal(raw, &next); jerr != nil {
+			return fmt.Errorf("bad config json: %w", jerr)
+		}
+		if uerr := edge.UpdateConfig(next); uerr != nil {
+			return uerr
+		}
+		if certMgr != nil && next.TLSCertFile != "" && next.TLSKeyFile != "" {
+			certMgr.SetPaths(next.TLSCertFile, next.TLSKeyFile)
+			if terr := certMgr.Reload(); terr != nil {
+				return terr
+			}
+		}
+		log.Printf("[vsm-edge] config + TLS reloaded (hot-reload, live sessions intact)")
+		return nil
+	}
+	if panelCtrl != nil {
+		panelCtrl.SetReloader(doFullReload)
+	}
+	stopSIGHUP := panel.WatchSIGHUP(func() { _ = doFullReload() })
+	defer stopSIGHUP()
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           edge,
@@ -267,12 +306,13 @@ func main() {
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("[vsm-edge] listening on %s -> decoy %s (ws: %s, users: %d)", cfg.ListenAddr, cfg.RelayUpstream, cfg.WSPathPrefix, len(cfg.Users))
-		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+		if certMgr != nil {
 			srv.TLSConfig = &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				NextProtos: []string{"h2", "http/1.1"},
+				MinVersion:     tls.VersionTLS12,
+				NextProtos:     []string{"h2", "http/1.1"},
+				GetCertificate: certMgr.GetCertificate,
 			}
-			errCh <- srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+			errCh <- srv.ListenAndServeTLS("", "")
 		} else {
 			errCh <- srv.ListenAndServe()
 		}
@@ -284,13 +324,20 @@ func main() {
 			log.Fatalf("[vsm-edge] server error: %v", err)
 		}
 	case <-sigCtx.Done():
-		log.Printf("[vsm-edge] получён сигнал остановки, выполняем graceful shutdown...")
+		log.Printf("[vsm-edge] получен сигнал остановки, выполняем graceful shutdown...")
+		// 1. Прекращаем приём новых сессий; живые продолжают работать.
+		edge.StartDraining()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shCtx)
 		if panelSrv != nil {
 			_ = panelSrv.Shutdown(shCtx)
 		}
+		// 2. Мягкий drain активных сессий до 5 c.
+		if left := edge.DrainSessions(5 * time.Second); left > 0 {
+			log.Printf("[vsm-edge] drain завершён по дедлайну, активных сессий осталось: %d", left)
+		}
+		// 3. Гарантированный сброс статистики трафика на диск.
 		if panelCtrl != nil {
 			if err := panelCtrl.SaveState(); err != nil {
 				log.Printf("[vsm-panel] failed to flush traffic stats on shutdown: %v", err)

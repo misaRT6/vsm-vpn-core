@@ -200,6 +200,16 @@ func newRekeyState() rekeyState {
 // (тесты: принудительные циклы re-key на обеих сторонах).
 var rekeyDefaultOverride atomic.Pointer[rekeyPolicy]
 
+// rekeyEvents — глобальный счётчик выполненных ротаций KeyUpdate (сторона
+// отправителя, оба транспорта WS/stream-one). Экспонируется в vsm_rekeys_total.
+var rekeyEvents atomic.Int64
+
+// AddRekeyEvent фиксирует одну ротацию ключей (вызывается на пути rekeySendLocked).
+func AddRekeyEvent() { rekeyEvents.Add(1) }
+
+// RekeyEventsTotal — суммарное число ротаций ключей с момента старта процесса.
+func RekeyEventsTotal() int64 { return rekeyEvents.Load() }
+
 // SetDefaultRekeyLimitsForTest задаёт глобальные пороги ротации для новых коннов.
 // Только для тестов: сбрасывается передачей нулевых значений.
 func SetDefaultRekeyLimitsForTest(maxBytes int64, period time.Duration) {

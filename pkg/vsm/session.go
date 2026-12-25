@@ -54,6 +54,7 @@ const (
 	admitUserQuota
 	admitUserDisabled
 	admitGlobalLimit
+	admitDraining
 )
 
 // admitSession атомарно проверяет лимиты и резервирует слот сессии.
@@ -64,6 +65,12 @@ const (
 // AEAD-обёртки. Всё под одной блокировкой — TOCTOU-гонка между проверкой
 // лимита и регистрацией невозможна.
 func (s *EdgeServer) admitSession(id, user, ip, logKind string, initialClose func()) (*vsmSession, admitDeny) {
+	// Draining: новые сессии отклоняются до проверки лимитов, живые не трогаются.
+	if s.draining.Load() {
+		s.denyLog(transportKindFromLogKind(logKind), ip, user, admitDraining)
+		s.handshakesFail.Add(1)
+		return nil, admitDraining
+	}
 	uc := s.getOrCreateUserCounters(user)
 	uc.lastSeen.Store(time.Now().Unix())
 	uc.lastIP.Store(ip)
@@ -113,6 +120,7 @@ func (s *EdgeServer) admitSession(id, user, ip, logKind string, initialClose fun
 		bytesUp:     &v.bytesUp,
 		bytesDown:   &v.bytesDown,
 		closeFn:     func() { v.close() },
+		kind:        transportKindFromLogKind(logKind),
 	}
 	s.activeSessions.Add(1)
 	uc.activeSessions.Add(1)
@@ -290,6 +298,7 @@ func (s *EdgeServer) denyLog(transport string, ip, user string, deny admitDeny) 
 		admitUserQuota:    "Traffic quota exceeded",
 		admitUserDisabled: "User disabled or expired",
 		admitGlobalLimit:  "Global max sessions reached",
+		admitDraining:     "Server draining: new sessions rejected",
 	}[deny]
 	s.AddLog("WARN", "ACL", ip, user, fmt.Sprintf("%s: %s", transport, msg))
 }

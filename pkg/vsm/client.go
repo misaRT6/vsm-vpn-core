@@ -40,6 +40,15 @@ type ClientConfig struct {
 	// ShaperProfile — профиль адаптивного ML-DPI шейпера:
 	// "balanced" (default) | "off" | "stealth".
 	ShaperProfile string `json:"shaperProfile,omitempty"`
+	// CamouflagePresetFile — путь к внешнему JSON-пресету камуфляжа
+	// (универсальный Марковский движок визитов). Битый файл/JSON — мягкий
+	// фоллбэк на встроенный профиль.
+	CamouflagePresetFile string `json:"camouflagePresetFile,omitempty"`
+	// CamouflagePresetInline — инлайн JSON-пресет (приоритет над файлом).
+	CamouflagePresetInline string `json:"camouflagePresetInline,omitempty"`
+	// H3Decoy — режим http3Decoy: часть decoy-запросов по QUIC/HTTP3,
+	// при резке UDP/443 — кэш запрета на 10 минут и чистый H2 fhttp.
+	H3Decoy bool `json:"h3Decoy,omitempty"`
 }
 
 type ClientStats struct {
@@ -92,6 +101,16 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid pqPublicKey: %w", err)
 		}
+	}
+	// Пресет камуфляжа и H3-режим переносятся в конфиг движка декоя.
+	if cfg.Camouflage.PresetFile == "" && cfg.CamouflagePresetFile != "" {
+		cfg.Camouflage.PresetFile = cfg.CamouflagePresetFile
+	}
+	if cfg.Camouflage.PresetInline == "" && cfg.CamouflagePresetInline != "" {
+		cfg.Camouflage.PresetInline = cfg.CamouflagePresetInline
+	}
+	if cfg.H3Decoy {
+		cfg.Camouflage.HTTP3Decoy = true
 	}
 	br, err := camouflage.NewBrowserEngine(cfg.Camouflage)
 	if err != nil {

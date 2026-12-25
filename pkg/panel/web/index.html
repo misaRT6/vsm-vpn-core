@@ -138,6 +138,49 @@
             </div>
           </div>
 
+          <div class="gauge-grid" id="v4-telemetry-row">
+            <div class="gauge-card">
+              <div class="gauge-ring" id="g-pq"></div>
+              <div class="gauge-info">
+                <div class="gauge-title">PQ Handshakes</div>
+                <div class="gauge-val mono" id="gv-pq">0</div>
+                <div class="gauge-sub" id="gs-pq">X25519 + ML-KEM-768</div>
+              </div>
+            </div>
+            <div class="gauge-card">
+              <div class="gauge-ring" id="g-rekey"></div>
+              <div class="gauge-info">
+                <div class="gauge-title">Re-Keys</div>
+                <div class="gauge-val mono" id="gv-rekey">0</div>
+                <div class="gauge-sub" id="gs-rekey">Ротаций AEAD-ключей</div>
+              </div>
+            </div>
+            <div class="gauge-card">
+              <div class="gauge-ring" id="g-nat"></div>
+              <div class="gauge-info">
+                <div class="gauge-title">UDP NAT</div>
+                <div class="gauge-val mono" id="gv-nat">0</div>
+                <div class="gauge-sub" id="gs-nat">Full-Cone привязок</div>
+              </div>
+            </div>
+            <div class="gauge-card">
+              <div class="gauge-ring" id="g-probes"></div>
+              <div class="gauge-info">
+                <div class="gauge-title">Probes Blocked</div>
+                <div class="gauge-val mono" id="gv-probes">0</div>
+                <div class="gauge-sub" id="gs-probes">SSRF-блокировок: 0</div>
+              </div>
+            </div>
+            <div class="gauge-card">
+              <div class="gauge-ring" id="g-cdn"></div>
+              <div class="gauge-info">
+                <div class="gauge-title">Multi-CDN</div>
+                <div class="gauge-val mono" id="gv-cdn">—</div>
+                <div class="gauge-sub" id="gs-cdn">Резервных CDN: 0</div>
+              </div>
+            </div>
+          </div>
+
           <div class="split-2-1">
             <div class="panel">
               <div class="panel-head">
@@ -382,6 +425,52 @@
               <button class="btn btn-secondary btn-sm" data-act="cdn-rf-preset" title="Готовый профиль под буферизирующие CDN РФ: packet-up + ротация GET 45–55 c">Оптимально под CDN (РФ)</button>
               <button class="btn btn-secondary btn-sm" data-act="dpi-optimal">Оптимально для ТСПУ / РФ</button>
               <button class="btn btn-primary" data-act="save-transport">Сохранить (Hot-Reload)</button>
+            </div>
+          </div>
+
+          <div class="panel cdn-card" id="v4-panel">
+            <div class="panel-head">
+              <div>
+                <h3>Post-Quantum · Shaper · Пресет камуфляжа (V4)</h3>
+                <p class="sub">Гибрид X25519 + ML-KEM-768, адаптивный ML-DPI шейпер и внешний JSON-пресет визитов. Всё автоматически попадает в <code>vsm://</code>, QR, <code>client.json</code> и <code>/sub/&lt;token&gt;</code>.</p>
+              </div>
+              <label class="switch" title="PQ-гибридный handshake">
+                <input id="cd-pq-en" type="checkbox">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Post-Quantum (X25519 + ML-KEM-768)</label>
+                <div class="input-row">
+                  <input id="pq-pub-view" class="input mono" type="text" readonly placeholder="PQ-ключ не сгенерирован">
+                  <button class="btn btn-primary btn-sm" data-act="pq-generate">Сгенерировать PQ-ключи</button>
+                </div>
+                <span class="hint">Ротация ключей применяется мгновенно (Hot-Reload): новые профили получают &pq=&lt;base64url&gt;, старые v2-клиенты продолжают работать по классике.</span>
+              </div>
+              <div class="field">
+                <label>ML-DPI Shaper</label>
+                <div class="seg" id="shaper-seg">
+                  <button type="button" class="seg-btn" data-val="off">off</button>
+                  <button type="button" class="seg-btn active" data-val="balanced">balanced</button>
+                  <button type="button" class="seg-btn" data-val="stealth">stealth</button>
+                </div>
+                <span class="hint">Профиль коалесинга аплинка и burst-shaping даунлинка. Экспортируется как &shaper=...</span>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>camouflagePresetFile (внешний JSON-пресет)</label>
+                <input id="cd-preset-file" class="input mono" type="text" placeholder="/etc/vsm/presets/streaming.json">
+                <span class="hint">Взвешенный Марковский обход (entry_weights → pages → transitions), human_pauses_ms, header_sets с подстановками {origin}/{referer_path}/{login}. Битый файл — мягкий фоллбэк на встроенный профиль.</span>
+              </div>
+              <div class="field">
+                <label>Горячая перезагрузка (без разрыва сессий)</label>
+                <div class="input-row">
+                  <button class="btn btn-secondary btn-sm" data-act="reload-core">Reload TLS/Config</button>
+                  <span class="hint" id="reload-hint">SIGHUP или кнопка: конфиг + TLS-сертификат перечитываются на лету, живые потоки не рвутся.</span>
+                </div>
+              </div>
             </div>
           </div>
 

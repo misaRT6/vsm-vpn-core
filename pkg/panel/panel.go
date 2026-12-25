@@ -40,6 +40,12 @@ type Panel struct {
 	limiter    *loginLimiter
 	basePath   string
 	staticFS   http.Handler
+
+	// V4: WAL-хранилище пользователей (O(1) мутации на 60k+) и хуки
+	// горячей перезагрузки TLS/конфига (main подключает реализацию).
+	wal      *WALStore
+	certMgr  *DynamicCertManager
+	reloader func() error
 }
 
 // New создаёт контроллер веб-панели управления VSM (3x-ui style).
@@ -83,7 +89,89 @@ func New(edge *vsm.EdgeServer, configPath string) (*Panel, error) {
 		basePath:   basePath,
 		staticFS:   http.FileServer(http.FS(sub)),
 	}
+
+	// V4: WAL поверх базового списка пользователей. Операции в WAL
+	// реплеятся поверх cfg.Users — восстановленный список применяется
+	// к edge до старта приёма трафика.
+	wal, users, err := OpenWALStore(configPath, cfg.Users)
+	if err != nil {
+		return nil, fmt.Errorf("wal init: %w", err)
+	}
+	p.wal = wal
+	if wal.OpsCount() > 0 || len(users) != len(cfg.Users) {
+		cfg.Users = users
+		if err := edge.UpdateConfig(cfg); err != nil {
+			_ = wal.Close()
+			return nil, fmt.Errorf("wal replay: %w", err)
+		}
+	}
+
+	// Периодический сброс накопленного трафика в WAL (пакетная операция).
+	go p.runTrafficFlusher()
 	return p, nil
+}
+
+// SetCertManager подключает менеджер динамических TLS-сертификатов (hot-reload).
+func (p *Panel) SetCertManager(m *DynamicCertManager) {
+	p.mu.Lock()
+	p.certMgr = m
+	p.mu.Unlock()
+}
+
+// SetReloader подключает полный цикл перезагрузки (конфиг с диска + TLS).
+// Вызывается из POST /api/reload и SIGHUP-обработчика.
+func (p *Panel) SetReloader(fn func() error) {
+	p.mu.Lock()
+	p.reloader = fn
+	p.mu.Unlock()
+}
+
+// runTrafficFlusher раз в 60 с пишет накопленный трафик в WAL одной пакетной операцией.
+func (p *Panel) runTrafficFlusher() {
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		snapshot := p.edge.UserStatsSnapshot()
+		if len(snapshot) == 0 {
+			continue
+		}
+		traffic := make(map[string]int64, len(snapshot))
+		for name, st := range snapshot {
+			traffic[name] = st.BytesUp + st.BytesDown
+		}
+		if err := p.wal.FlushTraffic(traffic); IsCompactionNeeded(err) {
+			_ = p.writeConfigToDisk(p.edge.Config())
+			_ = p.wal.TruncateWAL()
+		}
+	}
+}
+
+// commitUser — O(1) мутация пользователя: edge-реестр + WAL (без перезаписи server.json).
+func (p *Panel) commitUser(u proto.UserConfig) error {
+	if err := p.edge.UpsertUserHot(u); err != nil {
+		return err
+	}
+	err := p.wal.UpdateUser(u)
+	if IsCompactionNeeded(err) {
+		if werr := p.writeConfigToDisk(p.edge.Config()); werr != nil {
+			return werr
+		}
+		return p.wal.TruncateWAL()
+	}
+	return err
+}
+
+// removeUser — O(1) удаление: edge-реестр + WAL.
+func (p *Panel) removeUser(name string) error {
+	p.edge.DeleteUserHot(name)
+	err := p.wal.DeleteUser(name)
+	if IsCompactionNeeded(err) {
+		if werr := p.writeConfigToDisk(p.edge.Config()); werr != nil {
+			return werr
+		}
+		return p.wal.TruncateWAL()
+	}
+	return err
 }
 
 func (p *Panel) Handler() http.Handler {
@@ -91,10 +179,17 @@ func (p *Panel) Handler() http.Handler {
 	// Публичный эндпоинт подписки (Base64 vsm:// ссылка для Sherme VPN Windows & Android)
 	mux.HandleFunc("/sub/", p.handleSubscription)
 
+	// Prometheus-телеметрия (VSM v4): cookie панели или Bearer metricsToken.
+	mux.HandleFunc("/metrics", p.handleMetrics)
+
 	// Авторизация панели
 	mux.HandleFunc("/api/login", p.handleLogin)
 	mux.HandleFunc("/api/logout", p.handleLogout)
 	mux.HandleFunc("/api/me", p.requireAuth(p.handleMe))
+
+	// V4: горячая перезагрузка конфига+TLS и генерация PQ-ключей
+	mux.HandleFunc("/api/reload", p.requireAuth(p.handleReload))
+	mux.HandleFunc("/api/pq/generate", p.requireAuth(p.handlePQGenerate))
 
 	// Телеметрия и живые сессии (Kick)
 	mux.HandleFunc("/api/stats", p.requireAuth(p.handleStats))
@@ -182,7 +277,17 @@ func (p *Panel) SaveState() error {
 	}
 	cfg := p.edge.Config()
 	p.mu.Unlock()
-	return p.writeConfigToDisk(cfg)
+	snapshot := p.edge.UserStatsSnapshot()
+	traffic := make(map[string]int64, len(snapshot))
+	for name, st := range snapshot {
+		traffic[name] = st.BytesUp + st.BytesDown
+	}
+	_ = p.wal.FlushTraffic(traffic)
+	_ = p.wal.Sync()
+	if err := p.writeConfigToDisk(cfg); err != nil {
+		return err
+	}
+	return p.wal.TruncateWAL()
 }
 
 func (p *Panel) writeConfigToDisk(cfg vsm.ServerConfig) error {
@@ -215,7 +320,13 @@ func (p *Panel) writeConfigToDisk(cfg vsm.ServerConfig) error {
 	if err := os.WriteFile(tmp, raw, 0600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p.configPath)
+	if err := os.Rename(tmp, p.configPath); err != nil {
+		return err
+	}
+	// Полная запись содержит всё состояние WAL (edge-конфиг обновляется и
+	// инкрементально, и в UpdateConfig) — WAL можно обнулять.
+	_ = p.wal.TruncateWAL()
+	return nil
 }
 
 func (p *Panel) saveConfigLocked(cfg vsm.ServerConfig) error {
@@ -408,6 +519,14 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
 		q.Set("wsPath", cfg.WSPathPrefix)
 	}
+	// V4: пресет камуфляжа и HTTP/3 decoy экспортируются в URI
+	// (старые клиенты эти параметры игнорируют — обратная совместимость).
+	if pf := strings.TrimSpace(cd.CamouflagePresetFile); pf != "" {
+		q.Set("preset", pf)
+	}
+	if cd.H3Decoy {
+		q.Set("h3", "1")
+	}
 	if cfg.Camouflage.Mode != "" && cfg.Camouflage.Mode != "streaming" {
 		q.Set("camoMode", cfg.Camouflage.Mode)
 	}
@@ -477,6 +596,9 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		XHTTPMode:       defaultStr(cd.XHTTPMode, "stream-one"),
 		PQPublicKey:     cd.PQPublicKey,
 		ShaperProfile:   defaultStr(cd.ShaperProfile, "balanced"),
+		// V4: пресет камуфляжа и HTTP/3 decoy экспортируются в client.json.
+		CamouflagePresetFile: cd.CamouflagePresetFile,
+		H3Decoy:              cd.H3Decoy,
 		Camouflage: camouflage.Config{
 			BaseURL:              baseURL,
 			FallbackBaseURLs:     cd.FallbackBaseURLs,
@@ -568,11 +690,11 @@ func (p *Panel) handleUsers(w http.ResponseWriter, r *http.Request) {
 			req.Enabled = proto.BoolPtr(true)
 		}
 
+		// V4 WAL-путь: O(1) мутация (реестр + одна JSONL-строка), без
+		// перезаписи server.json на 60k юзерах.
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		cfg := p.edge.Config()
-		cfg.Users = append(cfg.Users, req)
-		if err := p.saveConfigLocked(cfg); err != nil {
+		if err := p.commitUser(req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -691,7 +813,8 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 		if oldName != existing.Name {
 			p.edge.RenameUserStats(oldName, existing.Name)
 		}
-		if err := p.saveConfigLocked(cfg); err != nil {
+		// V4 WAL-путь: O(1) мутация (реестр + одна JSONL-строка).
+		if err := p.commitUser(existing); err != nil {
 			if oldName != existing.Name {
 				p.edge.RenameUserStats(existing.Name, oldName)
 			}
@@ -702,8 +825,8 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": existing})
 
 	case http.MethodDelete:
-		cfg.Users = append(cfg.Users[:idx], cfg.Users[idx+1:]...)
-		if err := p.saveConfigLocked(cfg); err != nil {
+		// V4 WAL-путь: O(1) удаление + мгновенный kick сессий.
+		if err := p.removeUser(name); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -800,6 +923,9 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"tlsKeyFile":      cfg.TLSKeyFile,
 			"panelListenAddr": cfg.Panel.ListenAddr,
 			"panelBasePath":   cfg.Panel.BasePath,
+			// V4: пресет камуфляжа и токен /metrics.
+			"camouflagePresetFile": cfg.ClientDefaults.CamouflagePresetFile,
+			"metricsToken":         cfg.Panel.MetricsToken,
 		})
 
 	case http.MethodPut:
@@ -812,6 +938,9 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 			RateLimitPerMin int      `json:"rateLimitPerMin"`
 			TLSCertFile     string   `json:"tlsCertFile"`
 			TLSKeyFile      string   `json:"tlsKeyFile"`
+			// V4: пресет камуфляжа и токен /metrics.
+			CamouflagePresetFile string `json:"camouflagePresetFile"`
+			MetricsToken         string `json:"metricsToken"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
@@ -830,6 +959,8 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.TLSCertFile = strings.TrimSpace(req.TLSCertFile)
 		cfg.TLSKeyFile = strings.TrimSpace(req.TLSKeyFile)
+		cfg.ClientDefaults.CamouflagePresetFile = strings.TrimSpace(req.CamouflagePresetFile)
+		cfg.Panel.MetricsToken = strings.TrimSpace(req.MetricsToken)
 		if err := p.saveConfigLocked(cfg); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -923,9 +1054,13 @@ func (p *Panel) handleUsersBulk(w http.ResponseWriter, r *http.Request) {
 		existing[name] = true
 		created++
 	}
-	if err := p.saveConfigLocked(cfg); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+	// V4 WAL-путь: каждая мутация O(1) (одна JSONL-строка), без перезаписи server.json.
+	for _, u := range cfg.Users[len(cfg.Users)-created:] {
+		u := u
+		if err := p.commitUser(u); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	p.edge.AddLog("INFO", "PANEL", reqIP(r), "", fmt.Sprintf("Bulk created %d VPN clients (prefix=%s)", created, req.Prefix))
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "created": created})
@@ -1031,6 +1166,59 @@ func (p *Panel) handleTransport(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// handleReload — POST /api/reload: перечитать конфиг с диска + перезагрузить
+// TLS-сертификат БЕЗ разрыва живых сессий (тот же путь, что SIGHUP).
+func (p *Panel) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	p.mu.Lock()
+	fn := p.reloader
+	p.mu.Unlock()
+	if fn == nil {
+		writeErr(w, http.StatusServiceUnavailable, "reloader not attached")
+		return
+	}
+	if err := fn(); err != nil {
+		p.edge.AddLog("WARN", "PANEL", reqIP(r), "", fmt.Sprintf("Reload failed: %v", err))
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.edge.AddLog("INFO", "PANEL", reqIP(r), "", "Config + TLS reloaded via panel (hot-reload, live sessions intact)")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handlePQGenerate — POST /api/pq/generate: генерация seed ML-KEM-768,
+// запись pqPrivateKey + pqPublicKey в clientDefaults, экспорт во все профили.
+func (p *Panel) handlePQGenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seed, err := proto.GeneratePQSeedB64()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pub, err := proto.DerivePQPublicKeyB64(seed)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cfg := p.edge.Config()
+	cfg.PQPrivateKey = seed
+	cfg.ClientDefaults.PQPublicKey = pub
+	if err := p.saveConfigLocked(cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	p.edge.AddLog("WARN", "PANEL", reqIP(r), "", "Post-Quantum keys rotated (X25519 + ML-KEM-768)")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pqPublicKey": pub})
 }
 
 func (p *Panel) handleTLSInfo(w http.ResponseWriter, r *http.Request) {

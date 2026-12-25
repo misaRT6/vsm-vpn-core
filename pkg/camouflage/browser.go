@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -94,6 +95,15 @@ type SiteProfile struct {
 
 type Config struct {
 	BaseURL string `json:"baseUrl"`
+	// PresetFile — путь к внешнему JSON-пресету камуфляжа (универсальный
+	// Марковский движок визитов). Пусто/файл недоступен — встроенный профиль.
+	PresetFile string `json:"presetFile,omitempty"`
+	// PresetInline — инлайн JSON-пресет (приоритет над PresetFile).
+	PresetInline string `json:"presetInline,omitempty"`
+	// HTTP3Decoy — часть декой-запросов по реальному QUIC/HTTP3 как Chrome 133
+	// (Chrome реагирует на Alt-Svc: h3=:443). При блокировке UDP/443 клиент
+	// кэширует запрет H3 на 10 минут и работает чисто по H2 fhttp.
+	HTTP3Decoy bool `json:"http3Decoy,omitempty"`
 	// FallbackBaseURLs — резервные CDN-домены (Multi-CDN). При падении/блокировке
 	// текущего CDN клиент переключается на первый живой из списка.
 	FallbackBaseURLs []string `json:"fallbackBaseUrls,omitempty"`
@@ -122,6 +132,12 @@ type SessionContext struct {
 	ThumbURL      string
 	SegmentURLs   []string
 	Referer       string
+
+	// Служебные данные пресет-обхода (не сериализуются, не уходят в URI).
+	visitedSet    map[string]bool
+	stepsWalked   int
+	assetsFetched []string
+	firstPage     string // имя страницы входа (entry_weights) для тестов/телеметрии
 }
 
 // CurrentServerTimeMs возвращает актуальное серверное время с учётом смещения,
@@ -288,6 +304,12 @@ func (ep *cdnEndpoint) available(nowSec int64) bool {
 
 type BrowserEngine struct {
 	cfg Config
+
+	// Внешний JSON-пресет камуфляжа (VSM v4); nil = встроенный профиль.
+	preset *CamouflagePreset
+
+	// HTTP/3 (QUIC) декой-менеджер; nil = режим отключён.
+	h3 *h3Manager
 
 	// Multi-CDN: endpoints[0] — основной baseURL, дальше fallbackBaseUrls.
 	// epMu защищает список и активный индекс; parsedBase убран — активный
@@ -608,6 +630,15 @@ func NewBrowserEngine(cfg Config) (*BrowserEngine, error) {
 		Timeout:   4 * time.Second,
 		Transport: dohTr,
 	}
+
+	// Внешний JSON-пресет камуфляжа: валиден — движок Марковского обхода,
+	// бит/отсутствует — мягкий фоллбэк на встроенный профиль.
+	eng.preset = LoadPresetForClient(cfg.PresetInline, cfg.PresetFile)
+
+	// HTTP/3 (QUIC) декой: менеджер создаётся только при включённом режиме.
+	if cfg.HTTP3Decoy {
+		eng.h3 = newH3Manager(cfg)
+	}
 	return eng, nil
 }
 
@@ -780,6 +811,22 @@ func (e *BrowserEngine) dialHTTPS(ctx context.Context, network, addr string) (ne
 	return e.dialUTLS(ctx, host, addr, []string{"h2", "http/1.1"})
 }
 
+// maybeDecoyH3 — попытка выполнить GET-декой по QUIC/HTTP3 (режим http3Decoy).
+// Возвращает (resp, true) при успехе; (nil, false) — штатный H2-фоллбэк.
+// Туннельные запросы (POST/стриминговые GET) H3 не получают — только декой.
+func (e *BrowserEngine) maybeDecoyH3(req *http.Request) (*http.Response, bool) {
+	if e.h3 == nil || req.Method != http.MethodGet || !e.h3.shouldTry() {
+		return nil, false
+	}
+	resp, err := e.h3.doDecoyH3(req)
+	if err != nil {
+		// Резка UDP/443 или таймаут handshake: молча идём по H2 — Chrome
+		// ведёт себя так же (кэширует запрет h3 в Alt-Svc кэше).
+		return nil, false
+	}
+	return resp, true
+}
+
 func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) ([]byte, int, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
@@ -812,6 +859,11 @@ func (e *BrowserEngine) doBrowserGET(ctx context.Context, path, referer string) 
 	}
 	if referer != "" {
 		req.Header.Set("Referer", referer)
+	}
+	if h3resp, ok := e.maybeDecoyH3(req); ok {
+		defer h3resp.Body.Close()
+		body, err := readDecodedBody(h3resp, 4*1024*1024)
+		return body, h3resp.StatusCode, err
 	}
 	resp, derr := e.doDecoy(req)
 	if derr != nil {
@@ -888,6 +940,12 @@ func (e *BrowserEngine) doPageNavigate(ctx context.Context, path, referer string
 			req.Header.Set(k, v)
 		}
 	}
+	// Chrome 133 реагирует на Alt-Svc: h3=:443 — часть навигаций уходит в QUIC.
+	if h3resp, ok := e.maybeDecoyH3(req); ok {
+		defer h3resp.Body.Close()
+		body, err := readDecodedBody(h3resp, 4*1024*1024)
+		return body, h3resp.StatusCode, err
+	}
 	resp, derr := e.doDecoy(req)
 	if derr != nil {
 		return nil, 0, derr
@@ -954,6 +1012,17 @@ func slugFromPath(p string) string {
 // - "auto": заходит на главную любого сайта, сам извлекает реальные ссылки и ассеты из HTML и переходит по ним.
 // - "streaming" (default): классический профиль стриминговой платформы.
 func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, error) {
+	// Внешний JSON-пресет (VSM v4): валидация выполнена при загрузке —
+	// битый пресет сюда не доходит (LoadPresetForClient вернул nil).
+	if p := e.activePreset(); p != nil {
+		sess, err := e.emulatePresetWalk(ctx, p)
+		if err == nil {
+			return sess, nil
+		}
+		// Сайт-приманка недоступна на текущем шаге пресета — это не «битый
+		// пресет», а сетевая проблема; пробуем встроенный профиль для живости.
+		log.Printf("[vsm-camo] обход по пресету не удался (%v) — fallback на встроенный профиль", err)
+	}
 	mode := strings.ToLower(strings.TrimSpace(e.cfg.Profile.Mode))
 	switch mode {
 	case "custom":

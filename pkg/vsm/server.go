@@ -38,6 +38,9 @@ type PanelSettings struct {
 	Username     string `json:"username,omitempty"`
 	PasswordHash string `json:"passwordHash,omitempty"`
 	SessionKey   string `json:"sessionKey,omitempty"`
+	// MetricsToken — токен авторизации GET /metrics (Authorization: Bearer).
+	// Пусто — доступ только по cookie панели.
+	MetricsToken string `json:"metricsToken,omitempty"`
 }
 
 type TransportTuning struct {
@@ -69,6 +72,11 @@ type ClientProfileDefaults struct {
 	// PQPublicKey — публичный ключ ML-KEM-768 сервера (base64url) для
 	// PQ-гибридного handshake; попадает в vsm:// URI (&pq=) и client.json.
 	PQPublicKey string `json:"pqPublicKey,omitempty"`
+	// CamouflagePresetFile — путь к JSON-пресету камуфляжа для новых профилей
+	// (экспортируется в vsm:// URI (&preset=) и client.json).
+	CamouflagePresetFile string `json:"camouflagePresetFile,omitempty"`
+	// H3Decoy — включить HTTP/3 (QUIC) decoy в новых профилях (&h3=1, client.json).
+	H3Decoy bool `json:"h3Decoy,omitempty"`
 	// FallbackBaseURLs — резервные CDN-домены для Multi-CDN failover.
 	FallbackBaseURLs []string                  `json:"fallbackBaseUrls,omitempty"`
 	TLSFragment      camouflage.TLSFragConfig  `json:"tlsFragment,omitempty"`
@@ -94,6 +102,27 @@ type liveSession struct {
 	bytesUp     *atomic.Int64
 	bytesDown   *atomic.Int64
 	closeFn     func()
+	// kind — транспорт сессии для метрик (ws | stream-one | packet-up).
+	kind string
+}
+
+// Транспортные метки liveSession (Prometheus vsm_active_sessions{transport=...}).
+const (
+	liveKindWS        = "ws"
+	liveKindStreamOne = "stream-one"
+	liveKindPacketUp  = "packet-up"
+)
+
+// transportKindFromLogKind — сопоставление лог-метки admitSession метрике транспорта.
+func transportKindFromLogKind(logKind string) string {
+	switch logKind {
+	case "XHTTP/H2 tunnel":
+		return liveKindStreamOne
+	case "packet-up session":
+		return liveKindPacketUp
+	default:
+		return liveKindWS
+	}
 }
 
 type ServerConfig struct {
@@ -165,6 +194,15 @@ type ServerTelemetry struct {
 	DecoyHits      int64             `json:"decoyHits"`
 	NonceCacheSize int               `json:"nonceCacheSize"`
 	History        []ThroughputPoint `json:"history"`
+	// V4-телеметрия (панель оператора + Prometheus /metrics).
+	HandshakesPQ      int64            `json:"handshakesPq"`
+	HandshakesClassic int64            `json:"handshakesClassic"`
+	HandshakesReplay  int64            `json:"handshakesReplay"`
+	RekeysTotal       int64            `json:"rekeysTotal"`
+	UDPNATBindings    int              `json:"udpNatBindings"`
+	SSRFBlocked       int64            `json:"ssrfBlocked"`
+	Draining          bool             `json:"draining"`
+	TransportSessions map[string]int64 `json:"transportSessions"` // ws | stream-one | packet-up
 }
 
 var udpBufPool = sync.Pool{
@@ -265,15 +303,21 @@ func parseBlockedCIDRs(raw []string) []*net.IPNet {
 	return out
 }
 
+// ssrfBlockedTotal — глобальный счётчик SSRF-блокировок ACL (телеметрия/Prometheus).
+var ssrfBlockedTotal atomic.Int64
+
 func resolveSafeIP(ctx context.Context, host string, allowPrivate bool, blockedDomains []string, blockedCIDRs []*net.IPNet) (string, error) {
 	if isDomainBlocked(host, blockedDomains) {
+		ssrfBlockedTotal.Add(1)
 		return "", fmt.Errorf("blocked by domain acl: %s", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if !allowPrivate && isPrivateOrReservedIP(ip) {
+			ssrfBlockedTotal.Add(1)
 			return "", fmt.Errorf("blocked private ip: %s", host)
 		}
 		if isIPBlockedByCIDRs(ip, blockedCIDRs) {
+			ssrfBlockedTotal.Add(1)
 			return "", fmt.Errorf("blocked by cidr acl: %s", host)
 		}
 		return ip.String(), nil
@@ -292,6 +336,7 @@ func resolveSafeIP(ctx context.Context, host string, allowPrivate bool, blockedD
 			return a.IP.String(), nil
 		}
 	}
+	ssrfBlockedTotal.Add(1)
 	return "", fmt.Errorf("blocked resolved host: %s", host)
 }
 
@@ -408,6 +453,12 @@ type EdgeServer struct {
 	handshakesFail atomic.Int64
 	probesBlocked  atomic.Int64
 	decoyHits      atomic.Int64
+
+	// V4-метрики (Prometheus /metrics + панель).
+	handshakesClassicOK atomic.Int64
+	handshakesPQOK      atomic.Int64
+	handshakesReplay    atomic.Int64
+	draining            atomic.Bool
 
 	userStatsMu sync.RWMutex
 	userStats   map[string]*userCounters
@@ -809,6 +860,7 @@ func (s *EdgeServer) Telemetry() ServerTelemetry {
 	s.histMu.RUnlock()
 
 	now := time.Now().Unix()
+	hs := s.Handshakes()
 	return ServerTelemetry{
 		StartedAt:      s.startedAt,
 		UptimeSec:      now - s.startedAt,
@@ -824,7 +876,34 @@ func (s *EdgeServer) Telemetry() ServerTelemetry {
 		DecoyHits:      s.decoyHits.Load(),
 		NonceCacheSize: s.nonceCache.Size(),
 		History:        hist,
+
+		HandshakesPQ:      hs.PQOK,
+		HandshakesClassic: hs.ClassicOK,
+		HandshakesReplay:  hs.Replay,
+		RekeysTotal:       proto.RekeyEventsTotal(),
+		UDPNATBindings:    s.udpNAT.Size(),
+		SSRFBlocked:       s.SSRFBlockedTotal(),
+		Draining:          s.IsDraining(),
+		TransportSessions: s.transportSessionCounts(),
 	}
+}
+
+// transportSessionCounts — активные сессии по транспортам (для метрик панели).
+func (s *EdgeServer) transportSessionCounts() map[string]int64 {
+	out := map[string]int64{"ws": 0, "stream-one": 0, "packet-up": 0}
+	s.liveSessMu.RLock()
+	defer s.liveSessMu.RUnlock()
+	for _, ls := range s.liveSess {
+		switch ls.kind {
+		case liveKindWS:
+			out["ws"]++
+		case liveKindStreamOne:
+			out["stream-one"]++
+		case liveKindPacketUp:
+			out["packet-up"]++
+		}
+	}
+	return out
 }
 
 func (s *EdgeServer) Config() ServerConfig {
@@ -977,9 +1056,10 @@ func (s *EdgeServer) handleXHTTP(
 		return
 	}
 
+	isPQ := proto.IsPQHandshakePacketLen(len(payload))
 	keys, ackPacket, err := proto.VerifyClientHandshake(payload, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
-		s.handshakesFail.Add(1)
+		s.recordHandshakeFailure(err)
 		s.probesBlocked.Add(1)
 		s.AddLog("SEC", "AUTH", clientIP, "", fmt.Sprintf("Rejected XHTTP handshake: %v", err))
 		antiProbeJitterDelay()
@@ -987,6 +1067,11 @@ func (s *EdgeServer) handleXHTTP(
 		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peeked), r.Body))
 		rp.ServeHTTP(w, r)
 		return
+	}
+	if isPQ {
+		s.handshakesPQOK.Add(1)
+	} else {
+		s.handshakesClassicOK.Add(1)
 	}
 
 	sessID := fmt.Sprintf("vsm-h2-%d", s.sessSeq.Add(1))
@@ -1114,14 +1199,21 @@ func (s *EdgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isPQ := proto.IsPQHandshakePacketLen(len(firstPayload))
 	keys, ackPacket, err := proto.VerifyClientHandshake(firstPayload, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
-		s.handshakesFail.Add(1)
+		s.recordHandshakeFailure(err)
 		s.probesBlocked.Add(1)
 		s.AddLog("SEC", "AUTH", clientIP, "", fmt.Sprintf("Rejected handshake: %v", err))
 		antiProbeJitterDelay()
 		_ = ws.Close()
 		return
+	}
+
+	if isPQ {
+		s.handshakesPQOK.Add(1)
+	} else {
+		s.handshakesClassicOK.Add(1)
 	}
 
 	sessID := fmt.Sprintf("vsm-%d", s.sessSeq.Add(1))

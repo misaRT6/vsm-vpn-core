@@ -54,6 +54,10 @@ var (
 	ErrPQInvalidPacket = errors.New("invalid pq handshake packet")
 )
 
+// IsPQHandshakePacketLen — классификация handshake-пакета по длине на проводе
+// (та же граница, по которой VerifyClientHandshake выбирает ветку PQ).
+func IsPQHandshakePacketLen(n int) bool { return n >= PQHandshakeMinLen }
+
 // GeneratePQSeedB64 возвращает новый seed ML-KEM-768 (DecapsulationKey768)
 // в base64url — значение для pqPrivateKey в конфиге сервера.
 func GeneratePQSeedB64() (string, error) {

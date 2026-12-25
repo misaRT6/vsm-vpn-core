@@ -393,14 +393,20 @@ func (s *EdgeServer) handlePacketUpHandshake(
 	clientIP string,
 	decoy func(),
 ) {
+	isPQ := proto.IsPQHandshakePacketLen(len(body))
 	keys, _, err := proto.VerifyClientHandshake(body, s.serverPriv, s.pqPriv, s.userReg, s.nonceCache)
 	if err != nil {
-		s.handshakesFail.Add(1)
+		s.recordHandshakeFailure(err)
 		s.probesBlocked.Add(1)
 		s.AddLog("SEC", "AUTH", clientIP, "", fmt.Sprintf("Rejected packet-up handshake: %v", err))
 		antiProbeJitterDelay()
 		decoy()
 		return
+	}
+	if isPQ {
+		s.handshakesPQOK.Add(1)
+	} else {
+		s.handshakesClassicOK.Add(1)
 	}
 
 	reorder := proto.NewReorderBuffer(1, proto.MaxReorderWindow, packetStallTimeout, 512)

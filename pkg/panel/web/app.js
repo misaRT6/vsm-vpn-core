@@ -7,6 +7,9 @@ const state = {
   logs: [],
   logPaused: false,
   utlsFP: 'chrome',
+  shaperProfile: 'balanced',
+  pqPublicKey: '',
+  cdnFallbackCount: 0,
   cdnTransport: 'xhttp',
   cdnXHTTPMode: 'packet-up',
   shareUserName: '',
@@ -172,6 +175,7 @@ function bindSeg(containerId, cb) {
 bindSeg('client-filter-seg', val => { state.clientFilter = val; renderUsers(); });
 bindSeg('log-level-seg', val => { state.logLevel = val; loadLogs(); });
 bindSeg('utls-seg', val => { state.utlsFP = val; updateCamoPipeline(); });
+bindSeg('shaper-seg', val => { state.shaperProfile = val; });
 bindSeg('cd-transport-seg', val => {
   const pair = transportPairOf(val);
   state.cdnTransport = pair.transport;
@@ -290,6 +294,27 @@ async function loadStats() {
     renderDonut('g-nonce', noncePct, '#8b5cf6');
     document.getElementById('gv-nonce').textContent = `${t.nonceCacheSize}`;
     document.getElementById('gs-nonce').textContent = `Decoy-хитов: ${t.decoyHits}`;
+
+    // V4-телеметрия: PQ, Re-Keys, UDP NAT, Probes, Multi-CDN.
+    const v4 = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    const pqTot = (t.handshakesPq || 0) + (t.handshakesClassic || 0) + (t.handshakesFail || 0);
+    const pqPct = pqTot > 0 ? ((t.handshakesPq || 0) / pqTot) * 100 : 0;
+    renderDonut('g-pq', pqPct, '#a855f7');
+    v4('gv-pq', `${t.handshakesPq || 0}`);
+    v4('gs-pq', `Classic: ${t.handshakesClassic || 0} • Replay: ${t.handshakesReplay || 0}`);
+    renderDonut('g-rekey', Math.min(100, (t.rekeysTotal || 0) % 100), '#22d3ee');
+    v4('gv-rekey', `${t.rekeysTotal || 0}`);
+    v4('gs-rekey', t.rekeysTotal > 0 ? 'Ротаций AEAD-ключей' : 'Ротаций ещё не было');
+    renderDonut('g-nat', Math.min(100, (t.udpNatBindings || 0) / 10), '#f59e0b');
+    v4('gv-nat', `${t.udpNatBindings || 0}`);
+    v4('gs-nat', 'Full-Cone привязок (UDP-over-VSM)');
+    renderDonut('g-probes', Math.min(100, (t.probesBlocked || 0) % 100), '#ef4444');
+    v4('gv-probes', `${t.probesBlocked || 0}`);
+    v4('gs-probes', `SSRF-блокировок: ${t.ssrfBlocked || 0}`);
+    const cdnCount = state.cdnFallbackCount || 0;
+    renderDonut('g-cdn', cdnCount > 0 ? 100 : 10, cdnCount > 0 ? '#10b981' : '#64748b');
+    v4('gv-cdn', cdnCount > 0 ? `1+${cdnCount}` : '1');
+    v4('gs-cdn', cdnCount > 0 ? `Резервных CDN: ${cdnCount} • failover ok` : 'Резервных CDN: 0');
 
     document.getElementById('ov-total-traffic').textContent = fmtBytes(t.totalUpBytes + t.totalDnBytes);
     document.getElementById('ov-dn-tot').textContent = fmtBytes(t.totalDnBytes);
@@ -799,7 +824,15 @@ async function loadTransport() {
     document.getElementById('cd-pd-max').value = cd.packetDownlinkMaxSec || 55;
 
     state.utlsFP = cd.utlsFingerprint || 'chrome';
+    state.shaperProfile = cd.shaperProfile || 'balanced';
+    state.pqPublicKey = cd.pqPublicKey || '';
+    state.cdnFallbackCount = (cd.fallbackBaseUrls || []).length;
     document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.utlsFP));
+    document.querySelectorAll('#shaper-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.shaperProfile));
+    const pqEn = document.getElementById('cd-pq-en');
+    if (pqEn) pqEn.checked = !!state.pqPublicKey;
+    const pqView = document.getElementById('pq-pub-view');
+    if (pqView) pqView.value = state.pqPublicKey;
     document.getElementById('cd-pool').value = cd.poolSize || 4; document.getElementById('lbl-pool').textContent = cd.poolSize || 4;
     document.getElementById('cd-rot').value = cd.rotationMinutes || 45; document.getElementById('lbl-rot').textContent = cd.rotationMinutes || 45;
     document.getElementById('cd-doh').value = cd.dohServer || 'https://1.1.1.1/dns-query';
@@ -838,6 +871,8 @@ async function saveTransport() {
         },
         clientDefaults: {
           utlsFingerprint: state.utlsFP,
+          shaperProfile: state.shaperProfile || 'balanced',
+          pqPublicKey: document.getElementById('cd-pq-en') && document.getElementById('cd-pq-en').checked ? (state.pqPublicKey || '') : '',
           transport: state.cdnTransport || 'xhttp',
           xhttpMode: state.cdnXHTTPMode || 'packet-up',
           fallbackBaseUrls: document.getElementById('cd-fallback').value.split(',').map(s => s.trim()).filter(Boolean),
@@ -867,6 +902,31 @@ async function saveTransport() {
 }
 
 /* ROUTING & ACL & TLS */
+
+// generatePQKeys — ротация гибридных PQ-ключей (X25519 + ML-KEM-768).
+// Новый публичный ключ мгновенно попадает в vsm:// URI, QR, client.json и /sub.
+async function generatePQKeys() {
+  try {
+    const res = await api('api/pq/generate', { method: 'POST' });
+    state.pqPublicKey = res.pqPublicKey || '';
+    const view = document.getElementById('pq-pub-view');
+    if (view) view.value = state.pqPublicKey;
+    const en = document.getElementById('cd-pq-en');
+    if (en) en.checked = !!state.pqPublicKey;
+    toast('PQ-ключи сгенерированы (ML-KEM-768). Экспортированы в vsm:// и /sub (Hot-Reload)');
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+// reloadCoreConfig — POST /api/reload: конфиг + TLS с диска, живые сессии не рвутся.
+async function reloadCoreConfig() {
+  try {
+    await api('api/reload', { method: 'POST' });
+    const hint = document.getElementById('reload-hint');
+    if (hint) hint.textContent = 'Готово: конфиг + TLS перечитаны (' + new Date().toLocaleTimeString('ru-RU', { hour12: false }) + '), сессии не тронуты.';
+    toast('TLS/Config перезагружены (Hot-Reload, без разрыва сессий)');
+  } catch (err) { toast(err.message, 'err'); }
+}
+
 async function loadSettings() {
   try {
     const s = await api('api/settings');
@@ -880,6 +940,8 @@ async function loadSettings() {
     document.getElementById('set-blocked-cidrs').value = (s.blockedCidrs || []).join('\n');
     document.getElementById('set-blocked-ports').value = (s.blockedPorts || []).join(', ');
     document.getElementById('set-server-pub').value = s.serverPubHex || '';
+    const presetEl = document.getElementById('cd-preset-file');
+    if (presetEl) presetEl.value = s.camouflagePresetFile || '';
     if (!document.getElementById('tls-gen-domains').value && s.publicDomain) {
       document.getElementById('tls-gen-domains').value = s.publicDomain.split(':')[0] + ', 127.0.0.1';
     }
@@ -906,6 +968,7 @@ async function saveSettings() {
         rateLimitPerMin: parseInt(document.getElementById('set-ratelimit').value, 10) || 30,
         tlsCertFile: document.getElementById('set-cert').value.trim(),
         tlsKeyFile: document.getElementById('set-key').value.trim(),
+        camouflagePresetFile: (document.getElementById('cd-preset-file')?.value || '').trim(),
       }),
     });
     toast('Правила маршрутизации и ACL применены (Hot-Reload)');
@@ -1056,6 +1119,8 @@ const ACTS = {
   'copy-input': el => copyText(document.getElementById(el.dataset.val).value),
   'gen-tls': () => generateTLSCert(),
   'download-json': () => downloadClientJSON(),
+  'pq-generate': () => generatePQKeys(),
+  'reload-core': () => reloadCoreConfig(),
 };
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');

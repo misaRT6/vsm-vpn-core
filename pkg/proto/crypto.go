@@ -51,19 +51,8 @@ type UserKey struct {
 
 type UserRegistry struct {
 	mu     sync.RWMutex
-	users  []*UserKey
 	byID   map[[8]byte]*UserKey
 	byName map[string]*UserKey
-}
-
-func buildUserIndex(users []*UserKey) (map[[8]byte]*UserKey, map[string]*UserKey) {
-	byID := make(map[[8]byte]*UserKey, len(users))
-	byName := make(map[string]*UserKey, len(users))
-	for _, u := range users {
-		byID[u.ID] = u
-		byName[u.Name] = u
-	}
-	return byID, byName
 }
 
 func buildUserKeys(configs []UserConfig) ([]*UserKey, error) {
@@ -109,47 +98,102 @@ func buildUserKeys(configs []UserConfig) ([]*UserKey, error) {
 }
 
 func NewUserRegistry(configs []UserConfig) (*UserRegistry, error) {
-	users, err := buildUserKeys(configs)
+	byID, byName, err := buildUserIndex(configs)
 	if err != nil {
 		return nil, err
 	}
-	if len(users) == 0 {
+	if len(byName) == 0 {
 		return nil, errors.New("no users configured")
 	}
-	byID, byName := buildUserIndex(users)
-	return &UserRegistry{users: users, byID: byID, byName: byName}, nil
+	return &UserRegistry{byID: byID, byName: byName}, nil
 }
 
 // NewDynamicUserRegistry позволяет стартовать панель даже при пустом списке пользователей.
 func NewDynamicUserRegistry(configs []UserConfig) (*UserRegistry, error) {
-	users, err := buildUserKeys(configs)
+	byID, byName, err := buildUserIndex(configs)
 	if err != nil {
 		return nil, err
 	}
-	byID, byName := buildUserIndex(users)
-	return &UserRegistry{users: users, byID: byID, byName: byName}, nil
+	return &UserRegistry{byID: byID, byName: byName}, nil
+}
+
+// buildUserIndex строит O(1)-индексы реестра из конфигов.
+func buildUserIndex(configs []UserConfig) (map[[8]byte]*UserKey, map[string]*UserKey, error) {
+	users, err := buildUserKeys(configs)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID, byName := buildUserKeyIndex(users)
+	return byID, byName, nil
+}
+
+func buildUserKeyIndex(users []*UserKey) (map[[8]byte]*UserKey, map[string]*UserKey) {
+	byID := make(map[[8]byte]*UserKey, len(users))
+	byName := make(map[string]*UserKey, len(users))
+	for _, u := range users {
+		byID[u.ID] = u
+		byName[u.Name] = u
+	}
+	return byID, byName
 }
 
 // Replace атомарно обновляет список пользователей и O(1) индексы без перезапуска сервера (hot-reload).
 func (r *UserRegistry) Replace(configs []UserConfig) error {
-	users, err := buildUserKeys(configs)
+	byID, byName, err := buildUserIndex(configs)
 	if err != nil {
 		return err
 	}
-	byID, byName := buildUserIndex(users)
 	r.mu.Lock()
-	r.users = users
 	r.byID = byID
 	r.byName = byName
 	r.mu.Unlock()
 	return nil
 }
 
+// Upsert атомарно добавляет или обновляет одного пользователя за O(1)
+// (WAL-путь панели на 60k+ юзеров: без пересборки всего реестра).
+func (r *UserRegistry) Upsert(config UserConfig) error {
+	keys, err := buildUserKeys([]UserConfig{config})
+	if err != nil {
+		return err
+	}
+	uk := keys[0]
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prev, ok := r.byName[config.Name]; ok {
+		// Пользователь мог сменить PSK — старый ID-индекс подлежит замене.
+		if prevID := prev.ID; prev.ID != uk.ID {
+			delete(r.byID, prevID)
+		}
+	}
+	if other, dup := r.byID[uk.ID]; dup && other.Name != uk.Name {
+		return fmt.Errorf("duplicate psk/id between users %q and %q", other.Name, uk.Name)
+	}
+	r.byID[uk.ID] = uk
+	r.byName[uk.Name] = uk
+	return nil
+}
+
+// Delete атомарно удаляет пользователя за O(1).
+func (r *UserRegistry) Delete(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	uk, ok := r.byName[name]
+	if !ok {
+		return false
+	}
+	delete(r.byName, name)
+	delete(r.byID, uk.ID)
+	return true
+}
+
 func (r *UserRegistry) Snapshot() []*UserKey {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]*UserKey, len(r.users))
-	copy(out, r.users)
+	out := make([]*UserKey, 0, len(r.byName))
+	for _, u := range r.byName {
+		out = append(out, u)
+	}
 	return out
 }
 
