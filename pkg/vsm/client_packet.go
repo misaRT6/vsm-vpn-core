@@ -316,9 +316,10 @@ func (cc *packetClientConn) runUplinkLoop() {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, packetInFlightWindow)
 
-	// Наблюдатель простоя: досылает накопленный хвост < 32 КБ, когда очередь пуста.
+	// Наблюдатель простоя: досылает накопленный хвост < 32 КБ каждые 10 мс,
+	// сохраняя коалесинг мелких записей без 120-мс лага на интерактивных запросах.
 	go func() {
-		ticker := time.NewTicker(120 * time.Millisecond)
+		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
