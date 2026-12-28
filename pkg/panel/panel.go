@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"embed"
@@ -550,11 +551,9 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	if cfg.WSPathPrefix != "" && cfg.WSPathPrefix != "/live/chat/" {
 		q.Set("wsPath", cfg.WSPathPrefix)
 	}
-	// V4: пресет камуфляжа и HTTP/3 decoy экспортируются в URI
-	// (старые клиенты эти параметры игнорируют — обратная совместимость).
-	if pf := strings.TrimSpace(cd.CamouflagePresetFile); pf != "" {
-		q.Set("preset", pf)
-	}
+	// V4: HTTP/3 decoy экспортируется в URI. Локальный путь серверного
+	// CamouflagePresetFile в vsm:// НЕ утекает — само содержимое пресета
+	// встраивается в client.json (camouflagePresetInline).
 	if cd.H3Decoy {
 		q.Set("h3", "1")
 	}
@@ -633,6 +632,20 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 	if eco.MinIntervalSec <= 0 {
 		eco = camouflage.EcoCacheConfig{Enabled: true, MinIntervalSec: 35, MaxIntervalSec: 95, MaxRatioPct: 3.0}
 	}
+	// Сервер сам читает внешний JSON-пресет и встраивает его содержимое в
+	// client.json (camouflagePresetInline), чтобы клиенту не передавался
+	// бесполезный и приватный локальный путь файловой системы сервера.
+	var presetInline string
+	if pf := strings.TrimSpace(cd.CamouflagePresetFile); pf != "" {
+		if raw, rerr := os.ReadFile(pf); rerr == nil && len(raw) > 0 && len(raw) <= 256*1024 {
+			var compact bytes.Buffer
+			if json.Compact(&compact, raw) == nil {
+				presetInline = compact.String()
+			} else {
+				presetInline = strings.TrimSpace(string(raw))
+			}
+		}
+	}
 	return vsm.ClientConfig{
 		SocksListen:     "127.0.0.1:10808",
 		HTTPListen:      "127.0.0.1:10809",
@@ -649,9 +662,9 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		HostHeader:      strings.TrimSpace(cd.HostHeader),
 		MtuHint:         cd.MtuHint,
 		BackgroundChaff: cd.BackgroundChaff,
-		// V4: пресет камуфляжа и HTTP/3 decoy экспортируются в client.json.
-		CamouflagePresetFile: cd.CamouflagePresetFile,
-		H3Decoy:              cd.H3Decoy,
+		// V4: пресет камуфляжа отдаётся инлайном (без утечки пути сервера) + HTTP/3 decoy.
+		CamouflagePresetInline: presetInline,
+		H3Decoy:                cd.H3Decoy,
 		Camouflage: camouflage.Config{
 			BaseURL:              baseURL,
 			FallbackBaseURLs:     cd.FallbackBaseURLs,
