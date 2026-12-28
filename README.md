@@ -5,7 +5,7 @@
 ![Crypto](https://img.shields.io/badge/Crypto-X25519%20%2B%20ML--KEM--768%20%2B%20ChaCha20--Poly1305-3b82f6?style=flat-square)
 ![Transport](https://img.shields.io/badge/Transport-XHTTP%20H2%20(packet--up%20%7C%20stream--one)%20%2B%20WSS-6366f1?style=flat-square)
 
-**VSM (Video Segment Masking)** — экспериментальный VPN-протокол, сервер (`vsm-edge`), CLI-клиент (`vsm-client`) и Telegram-бот (`vsm-tgbot`) на Go. Идея выросла из переосмысления лёгкого транспорта вроде **VLESS + XHTTP**, но с упором на **маскировку под живой сайт с видео-сегментами (`.m3u8`/`.ts`) и устойчивую работу за российскими и зарубежными CDN** (Яндекс CDN / Gcore, TurboFlarer, CDNvideo, cdnnow!, Cloudflare).
+**VSM (Video Segment Masking)** — экспериментальный VPN-протокол, сервер (`vsm-edge`), CLI-клиент (`vsm-client`) и Telegram-бот (`vsm-tgbot`) на Go. Идея выросла из переосмысления лёгкого транспорта вроде **VLESS + XHTTP**, но с упором на **маскировку под живой сайт с видео-сегментами (`.m3u8`/`.ts`) и устойчивую работу за российскими и зарубежными CDN** (Яндекс CDN / Gcore, TurboFlare, CDNvideo, cdnnow!, Cloudflare).
 
 > [!WARNING]
 > **Дисклеймер:** это чистый вайб-код. Автор ни за что не отвечает — используйте исключительно на свой страх и риск («AS IS»). Были проведены серьёзные тестирования.
