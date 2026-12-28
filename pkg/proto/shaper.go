@@ -330,27 +330,32 @@ func shaperProfileEnum(p ShaperProfile) int32 {
 	}
 }
 
-// computePadLenShared — общая политика паддинга WS/stream-one коннов:
-// нелинейный паддинг (не кратный 16), расширенные диапазоны в stealth,
-// классическое равномерное распределение v2 при off.
+// computePadLenShared — общая политика паддинга WS/stream-one/packet-up коннов:
+// нелинейный паддинг (не кратный 16) с компактным профилем для мелких C->S кадров
+// (yamux WindowUpdate/ACK/HTTP GET), чтобы не раздувать c2s_len_mean выше
+// естественного браузерного HTTP/2 профиля (40–90 Б) и не сжигать трафик CDN.
 func computePadLenShared(rng *rand.ChaCha8, prof int32, dataLen int, seq uint64) int {
 	var minPad, maxPad int
 	switch {
-	case seq < 12 || dataLen < 512:
-		minPad, maxPad = 32, 320
+	case dataLen < 128 && seq >= 6:
+		minPad, maxPad = 1, 29
+	case seq < 6 || dataLen < 512:
+		minPad, maxPad = 7, 63
 	case dataLen >= 16200:
-		minPad, maxPad = 0, 48
+		minPad, maxPad = 0, 31
 	default:
-		minPad, maxPad = 16, 160
+		minPad, maxPad = 7, 79
 	}
 	if ShaperProfile(prof) == ShaperStealth {
 		switch {
-		case seq < 12 || dataLen < 512:
-			minPad, maxPad = 64, 512
+		case dataLen < 128 && seq >= 6:
+			minPad, maxPad = 3, 47
+		case seq < 6 || dataLen < 512:
+			minPad, maxPad = 11, 95
 		case dataLen >= 16200:
-			minPad, maxPad = 0, 64
+			minPad, maxPad = 0, 47
 		default:
-			minPad, maxPad = 32, 256
+			minPad, maxPad = 13, 127
 		}
 	}
 	if prof == 0 { // off: равномерное распределение v2 (с гарантией не-кратности 16)
