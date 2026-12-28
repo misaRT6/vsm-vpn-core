@@ -496,6 +496,11 @@ func defaultStr(s, def string) string {
 	return s
 }
 
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#39;")
+	return r.Replace(s)
+}
+
 func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *http.Request) string {
 	hostPort := strings.TrimSpace(cfg.PublicDomain)
 	if hostPort == "" {
@@ -875,7 +880,22 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 				if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 					scheme = "https"
 				}
-				subURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, subPath)
+				subHost := r.Host
+				// Если админ открыл панель через localhost/127.0.0.1, но в настройках
+				// задан публичный домен или LAN IP — подставляем его в QR подписки,
+				// чтобы телефон по Wi-Fi/интернету реально достучался до /sub/.
+				if h, port, herr := net.SplitHostPort(subHost); herr == nil && (h == "127.0.0.1" || strings.EqualFold(h, "localhost") || h == "::1") {
+					if pub := strings.TrimSpace(cfg.PublicDomain); pub != "" {
+						pubHost := pub
+						if ph, _, perr := net.SplitHostPort(pub); perr == nil {
+							pubHost = ph
+						}
+						if pubHost != "" && pubHost != "127.0.0.1" && !strings.EqualFold(pubHost, "localhost") {
+							subHost = net.JoinHostPort(pubHost, port)
+						}
+					}
+				}
+				subURL := fmt.Sprintf("%s://%s%s", scheme, subHost, subPath)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"vsmUri":       vsmURI,
 					"qrDataUrl":    encodeQRDataURL(vsmURI, len(vsmURI) > 250),
@@ -1646,6 +1666,18 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			up, dn := st.BytesUp, st.BytesDown
 			if up == 0 && dn == 0 {
 				dn = u.TrafficUsedBytes
+			}
+			// Если ссылку /sub/<token> открыл мобильный браузер (например после
+			// сканирования QR-кода камерой телефона) — отдаём страницу с
+			// авто-редиректом в приложение Sherme VPN (vsm://...) + кнопкой копирования.
+			if r.URL.Query().Get("raw") != "1" && strings.Contains(r.Header.Get("Accept"), "text/html") {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				escURI := htmlEscape(uri)
+				escName := htmlEscape(u.Name)
+				jsURI, _ := json.Marshal(uri)
+				_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VSM — %s</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif;padding:20px}.card{max-width:420px;width:100%%;background:#111827;border:1px solid #1f2937;border-radius:14px;padding:24px;text-align:center}h1{font-size:20px;margin:0 0 8px}p{color:#9ca3af;font-size:14px;margin:0 0 20px}.btn{display:block;width:100%%;box-sizing:border-box;padding:14px 16px;border-radius:10px;border:none;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none;margin-bottom:10px}.primary{background:#10b981;color:#052e16}.sec{background:#1f2937;color:#e5e7eb}</style></head><body><div class="card"><h1>Подключение VSM (%s)</h1><p>Открываем профиль в приложении Sherme VPN…</p><a class="btn primary" id="open-btn" href="%s">Открыть в Sherme VPN</a><button class="btn sec" id="copy-btn" type="button">Скопировать ссылку vsm://</button></div><script>const u=%s;setTimeout(()=>{window.location.href=u;},150);document.getElementById('copy-btn').onclick=async()=>{try{await navigator.clipboard.writeText(u);document.getElementById('copy-btn').textContent='Скопировано!';}catch{prompt('Скопируйте ссылку:',u);}};</script></body></html>`, escName, escName, escURI, string(jsURI))
+				return
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Profile-Title", base64.StdEncoding.EncodeToString([]byte("VSM-"+u.Name)))
