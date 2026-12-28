@@ -396,7 +396,7 @@ select.input { appearance: none; }
 .drawer-body { padding: var(--s4); overflow-y: auto; display: flex; flex-direction: column; gap: var(--s3); flex: 1; }
 .drawer-foot { display: flex; justify-content: flex-end; gap: var(--s2); padding-top: var(--s3); }
 .qr-card { display: flex; gap: var(--s4); align-items: center; border: 1px solid var(--ln2); padding: var(--s3); background: var(--pn2); }
-.qr-card img { background: #fff; padding: 4px; image-rendering: pixelated; }
+.qr-card img { background: #fff; padding: 10px; border-radius: 6px; image-rendering: pixelated; flex-shrink: 0; }
 .qr-meta strong { color: var(--ink); font-size: 13px; }
 
 /* ============ ТОСТЫ ============ */

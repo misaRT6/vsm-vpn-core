@@ -1125,10 +1125,14 @@
       </div>
       <div class="drawer-body">
         <div class="qr-card">
-          <img id="qr-img" width="196" height="196" alt="VSM QR">
+          <img id="qr-img" width="232" height="232" alt="VSM QR">
           <div class="qr-meta">
-            <strong>Отсканируй в Sherme VPN</strong>
-            <p class="sub">Или скопируй ссылку <code>vsm://</code> и вставь в приложении на Windows / Android.</p>
+            <strong id="qr-title">Отсканируй в Sherme VPN</strong>
+            <p class="sub" id="qr-desc">Или скопируй ссылку <code>vsm://</code> и вставь в приложении на Windows / Android.</p>
+            <div class="seg" id="qr-mode-seg" style="margin-top:8px">
+              <button type="button" class="seg-btn active" data-val="sub">QR подписки (Рек.)</button>
+              <button type="button" class="seg-btn" data-val="uri">QR прямой vsm://</button>
+            </div>
             <div class="btn-row" style="margin-top:10px">
               <button class="btn btn-primary btn-sm" data-act="copy-input" data-val="share-uri">Копировать vsm://</button>
               <button class="btn btn-secondary btn-sm" data-act="download-json">Скачать client.json</button>

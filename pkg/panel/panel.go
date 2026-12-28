@@ -538,12 +538,11 @@ func (p *Panel) buildUserVSMURI(cfg vsm.ServerConfig, u proto.UserConfig, r *htt
 	if len(cd.FallbackBaseURLs) > 0 {
 		q.Set("cdn", strings.Join(cd.FallbackBaseURLs, ","))
 	}
-	// PQ-гибридный handshake: публичный ключ ML-KEM-768 выводится из pqPrivateKey
-	// сервера и уходит в URI/QR//sub — клиент применяет X25519+ML-KEM-768.
-	if cfg.PQPrivateKey != "" {
-		if pqPub, perr := proto.DerivePQPublicKeyB64(cfg.PQPrivateKey); perr == nil {
-			q.Set("pq", pqPub)
-		}
+	// PQ-гибридный handshake: экспортируем &pq= только если PQ включён
+	// в clientDefaults (тумблер в панели). Выключение тумблера реально убирает
+	// 1580-байтный ключ из vsm:// URI.
+	if pqPub := strings.TrimSpace(cd.PQPublicKey); pqPub != "" {
+		q.Set("pq", pqPub)
 	}
 	if sp := strings.TrimSpace(cd.ShaperProfile); sp != "" && sp != "balanced" {
 		q.Set("shaper", sp)
@@ -668,7 +667,7 @@ func (p *Panel) buildUserClientJSON(cfg vsm.ServerConfig, u proto.UserConfig, r 
 		Camouflage: camouflage.Config{
 			BaseURL:              baseURL,
 			FallbackBaseURLs:     cd.FallbackBaseURLs,
-			PacketDownlinkMaxSec: packetDownlinkMaxSecFor(cd.XHTTPMode),
+			PacketDownlinkMaxSec: packetDownlinkMaxSecFor(cd.XHTTPMode, cfg.Transport.PacketDownlinkMaxSec),
 			EdgeIP:               cd.EdgeIP,
 			DoHServer:            doh,
 			HandshakeTimeoutSec:  35,
@@ -694,14 +693,40 @@ func userAgentFor(cd vsm.ClientProfileDefaults) string {
 	return camouflage.DefaultUAForFingerprint(cd.UTLSFingerprint)
 }
 
-// packetDownlinkMaxSecFor — рекомендуемый интервал ротации GET под выбранный режим:
-// packet-up по умолчанию доходит до 55 c (под 60s origin timeout РФ CDN);
-// точная подстройка под Cloudflare (90 c) делается вручную в профиле.
-func packetDownlinkMaxSecFor(xhttpMode string) int {
+// packetDownlinkMaxSecFor — интервал ротации GET под выбранный режим:
+// для packet-up берёт настройку из панели (по умолчанию 55 c под 60s origin timeout РФ CDN).
+func packetDownlinkMaxSecFor(xhttpMode string, configured int) int {
 	if strings.EqualFold(strings.TrimSpace(xhttpMode), "packet-up") {
+		if configured >= 15 && configured <= 120 {
+			return configured
+		}
 		return 55
 	}
 	return 0
+}
+
+// encodeQRDataURL кодирует строку в пиксель-перфект PNG QR-код (data URL).
+// Отрицательный размер в go-qrcode задаёт целое число пикселей на модуль,
+// поэтому QR никогда не превращается в размытую кашу и не падает на длинных URI.
+func encodeQRDataURL(content string, lowECC bool) string {
+	level := qrcode.Medium
+	modulePx := -6
+	if lowECC || len(content) > 250 {
+		level = qrcode.Low
+		modulePx = -4
+	}
+	if len(content) > 900 {
+		modulePx = -3
+	}
+	q, err := qrcode.New(content, level)
+	if err != nil {
+		return ""
+	}
+	pngBytes, err := q.PNG(modulePx)
+	if err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 }
 
 func (p *Panel) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -845,15 +870,19 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 		for _, u := range cfg.Users {
 			if u.Name == name {
 				vsmURI := p.buildUserVSMURI(cfg, u, r)
-				qrDataURL := ""
-				if pngBytes, err := qrcode.Encode(vsmURI, qrcode.Medium, 220); err == nil {
-					qrDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+				subPath := p.basePath + "/sub/" + u.SubToken
+				scheme := "http"
+				if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+					scheme = "https"
 				}
+				subURL := fmt.Sprintf("%s://%s%s", scheme, r.Host, subPath)
 				writeJSON(w, http.StatusOK, map[string]any{
-					"vsmUri":     vsmURI,
-					"qrDataUrl":  qrDataURL,
-					"clientJson": p.buildUserClientJSON(cfg, u, r),
-					"subPath":    p.basePath + "/sub/" + u.SubToken,
+					"vsmUri":       vsmURI,
+					"qrDataUrl":    encodeQRDataURL(vsmURI, len(vsmURI) > 250),
+					"qrSubDataUrl": encodeQRDataURL(subURL, false),
+					"subUrl":       subURL,
+					"clientJson":   p.buildUserClientJSON(cfg, u, r),
+					"subPath":      subPath,
 				})
 				return
 			}
@@ -1601,6 +1630,9 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			// V5 анти-слив: лимит устройств (HWID) — ?hwid= или X-Device-ID;
 			// сверх maxDevices — 403 (пустой hwid — устройство не учитывается).
 			hwid := strings.TrimSpace(r.URL.Query().Get("hwid"))
+			if hwid == "" {
+				hwid = strings.TrimSpace(r.Header.Get("X-VSM-HWID"))
+			}
 			if hwid == "" {
 				hwid = strings.TrimSpace(r.Header.Get("X-Device-ID"))
 			}

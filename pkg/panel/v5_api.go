@@ -4,13 +4,10 @@ package panel
 // сброс устройств, TOTP-настройки (генерация секрета + otpauth:// QR).
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/skip2/go-qrcode"
 )
 
 // registerV5Routes — маршруты v5 (вызывается из Handler).
@@ -102,10 +99,7 @@ func (p *Panel) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	// не подтвердит его валидным 6-значным кодом в /api/totp/verify.
 	p.pendingTOTPSecret = secret
 	uri := TOTPProvisioningURI(secret, cfg.Panel.Username, "VSM Control")
-	qrDataURL := ""
-	if png, qerr := qrcode.Encode(uri, qrcode.Medium, 220); qerr == nil {
-		qrDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
-	}
+	qrDataURL := encodeQRDataURL(uri, false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"enabled":    cfg.Panel.TOTPEnabled,

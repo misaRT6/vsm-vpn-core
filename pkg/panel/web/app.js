@@ -15,6 +15,9 @@ const state = {
   cdnXHTTPMode: 'packet-up',
   shareUserName: '',
   shareClientJson: null,
+  shareQrUri: '',
+  shareQrSub: '',
+  shareUriLen: 0,
   pollTimer: null,
   // V5: аудит-журнал и роль кластера.
   audit: [],
@@ -209,6 +212,7 @@ bindSeg('shaper-seg', val => { state.shaperProfile = val; });
 // V5: браузерный профиль автоматически синхронизирует и legacy utlsFingerprint.
 bindSeg('cd-profile-seg', val => setBrowserProfileUI(val));
 bindSeg('cluster-role-seg', val => { state.clusterRole = val; });
+bindSeg('qr-mode-seg', val => setShareQRMode(val));
 bindSeg('cd-transport-seg', val => {
   const pair = transportPairOf(val);
   state.cdnTransport = pair.transport;
@@ -698,16 +702,40 @@ async function deleteUser(name) {
   catch (err) { toast(err.message, 'err'); }
 }
 
+function setShareQRMode(mode) {
+  document.querySelectorAll('#qr-mode-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === mode));
+  const img = document.getElementById('qr-img');
+  const title = document.getElementById('qr-title');
+  const desc = document.getElementById('qr-desc');
+  if (mode === 'sub' && state.shareQrSub) {
+    img.src = state.shareQrSub;
+    title.textContent = 'QR подписки (/sub/) — сканируется мгновенно';
+    desc.textContent = state.shareUriLen > 500
+      ? 'Включён PQ (ML-KEM-768, ~1900 байт) — в QR зашита короткая ссылка подписки. Приложение само подтянет полный конфиг с PQ.'
+      : 'Короткая ссылка подписки с автообновлением настроек.';
+  } else {
+    img.src = state.shareQrUri || '';
+    title.textContent = 'QR прямой ссылки vsm://';
+    desc.textContent = state.shareUriLen > 500
+      ? 'Внимание: с включённым PQ ссылка очень длинная (~1900 байт) — для быстрого сканирования камерой лучше используй «QR подписки».'
+      : 'Прямая ссылка vsm:// со всеми параметрами V5.';
+  }
+}
+
 async function openShareDrawer(name) {
   try {
     const data = await api(`api/users/${encodeURIComponent(name)}/config`);
     state.shareUserName = name;
     state.shareClientJson = data.clientJson;
+    state.shareQrUri = data.qrDataUrl || '';
+    state.shareQrSub = data.qrSubDataUrl || '';
+    state.shareUriLen = (data.vsmUri || '').length;
     document.getElementById('share-drawer-title').textContent = `Конфиг: ${name}`;
     document.getElementById('share-uri').value = data.vsmUri;
-    document.getElementById('share-sub').value = `${location.origin}${data.subPath}`;
+    document.getElementById('share-sub').value = data.subUrl || `${location.origin}${data.subPath}`;
     document.getElementById('share-json').value = JSON.stringify(data.clientJson, null, 2);
-    document.getElementById('qr-img').src = data.qrDataUrl || '';
+    // Если ссылка длинная (включён PQ 1580 байт), по умолчанию показываем короткий QR подписки.
+    setShareQRMode(state.shareUriLen > 500 && state.shareQrSub ? 'sub' : 'uri');
     renderShareV5Params(data.vsmUri, data.clientJson || {});
     document.getElementById('share-drawer').classList.remove('hidden');
   } catch (err) { toast(err.message, 'err'); }
