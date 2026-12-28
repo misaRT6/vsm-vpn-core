@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/skip2/go-qrcode"
 )
@@ -15,12 +16,18 @@ import (
 // registerV5Routes — маршруты v5 (вызывается из Handler).
 func (p *Panel) registerV5Routes(mux *http.ServeMux) {
 	// Кластерный sync — БЕЗ requireAuth (авторизация = HMAC-подпись дельты).
+	// p.cluster читается под мьютексом на каждый запрос: PUT /api/settings
+	// пересоздаёт менеджер (hot-reapply), замыкание обязано видеть актуальный.
 	mux.HandleFunc("/api/cluster/sync", func(w http.ResponseWriter, r *http.Request) {
-		p.cluster.HandleSync(p, w, r)
+		p.mu.Lock()
+		cs := p.cluster
+		p.mu.Unlock()
+		cs.HandleSync(p, w, r)
 	})
 	mux.HandleFunc("/api/audit", p.requireAuth(p.handleAudit))
 	mux.HandleFunc("/api/backup/now", p.requireAuth(p.handleBackupNow))
 	mux.HandleFunc("/api/totp/setup", p.requireAuth(p.handleTOTPSetup))
+	mux.HandleFunc("/api/totp/verify", p.requireAuth(p.handleTOTPVerify))
 }
 
 // handleAudit — GET /api/audit[?action=login&limit=200]: кольцевой буфер аудита.
@@ -108,6 +115,31 @@ func (p *Panel) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		"otpauthUri": uri,
 		"qrDataUrl":  qrDataURL,
 	})
+}
+
+// handleTOTPVerify — POST /api/totp/verify {code}: проверка кода из
+// приложения-аутентификатора против настроенного секрета. Используется UI
+// для подтверждения включения 2FA: пользователь сканирует QR и вводит код —
+// панель подтверждает, что секрет действительно работает, ДО доверия ему.
+func (p *Panel) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cfg := p.edge.Config()
+	ok := cfg.Panel.TOTPEnabled && VerifyTOTP(cfg.Panel.TOTPSecret, req.Code, time.Now())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "invalid TOTP code")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // parseIntSafe — atoi без паники; невалидное -> def.

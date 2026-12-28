@@ -792,6 +792,9 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 		ServerName:         serverName,
 		InsecureSkipVerify: e.cfg.InsecureSkipVerify,
 		NextProtos:         alpn,
+		// Пустой PSK-ext (полный handshake) скрывается из hello — отпечаток
+		// не меняется; при resumption ext инициализируется тикетом.
+		OmitEmptyPsk: true,
 		// 0-RTT resumption (VSM v5): общий per-origin LRU-кэш сессий движка —
 		// повторные конны к тому же origin переиспользуют Session Tickets.
 		// PreferSkipResumptionOnNilExtension предотвращает панику uTLS на
@@ -817,10 +820,32 @@ func (e *BrowserEngine) dialUTLS(ctx context.Context, serverName string, addr st
 			_ = rawConn.Close()
 			return nil, err
 		}
+		hasSessionTicket, hasPSK := false, false
 		for _, ext := range spec.Extensions {
 			if alpnExt, ok := ext.(*utls.ALPNExtension); ok && len(alpn) > 0 {
 				alpnExt.AlpnProtocols = alpn
 			}
+			switch ext.(type) {
+			case utls.ISessionTicketExtension:
+				hasSessionTicket = true
+			case utls.PreSharedKeyExtension:
+				hasPSK = true
+			}
+		}
+		// 0-RTT resumption (VSM v5): спеки из UTLSIdToSpec не содержат PSK-ext,
+		// и uTLS с PreferSkipResumptionOnNilExtension МОЛЧА пропускает resumption
+		// (assertCanSkip в u_session_controller.go) — полные ECDHE-handshake на
+		// каждом конне, устойчивый признак не-браузера. Добавляем PSK-ext ПОСЛЕДНИМ
+		// (uAssert checkSessionExts: pre_shared_key обязан быть последним ext):
+		// пустой PSK опускается в hello только при Config.OmitEmptyPsk=true
+		// (session controller ПЕРЕЗАПИСЫВАет флаг ext'а из конфига), а при
+		// resumption инициализируется тикетом из кэша.
+		// Флаг PreferSkipResumptionOnNilExtension остаётся страховкой от паники.
+		if !hasSessionTicket {
+			spec.Extensions = append(spec.Extensions, &utls.SessionTicketExtension{})
+		}
+		if !hasPSK {
+			spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{})
 		}
 		uConn = utls.UClient(rawConn, uCfg, utls.HelloCustom)
 		if err := uConn.ApplyPreset(&spec); err != nil {

@@ -8,6 +8,7 @@ const state = {
   logPaused: false,
   utlsFP: 'chrome',
   shaperProfile: 'balanced',
+  browserProfile: 'chrome133',
   pqPublicKey: '',
   cdnFallbackCount: 0,
   cdnTransport: 'xhttp',
@@ -15,6 +16,10 @@ const state = {
   shareUserName: '',
   shareClientJson: null,
   pollTimer: null,
+  // V5: аудит-журнал и роль кластера.
+  audit: [],
+  auditAction: '',
+  clusterRole: 'standalone',
 };
 
 const TAB_TITLES = {
@@ -123,19 +128,25 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errEl = document.getElementById('login-error');
   errEl.classList.add('hidden');
+  const totpEl = document.getElementById('login-totp');
   try {
     await api('api/login', {
       method: 'POST',
       body: JSON.stringify({
         username: document.getElementById('login-user').value.trim(),
         password: document.getElementById('login-pass').value,
+        totp: (totpEl.value || '').trim(),
       }),
     });
     document.getElementById('login-pass').value = '';
+    totpEl.value = '';
+    document.getElementById('field-totp').classList.add('hidden');
     showApp();
   } catch (err) {
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
+    // 2FA включена, но код не передан/неверен — раскрываем поле TOTP.
+    if (/totp/i.test(err.message)) document.getElementById('field-totp').classList.remove('hidden');
   }
 });
 
@@ -174,8 +185,16 @@ function bindSeg(containerId, cb) {
 }
 bindSeg('client-filter-seg', val => { state.clientFilter = val; renderUsers(); });
 bindSeg('log-level-seg', val => { state.logLevel = val; loadLogs(); });
+bindSeg('audit-action-seg', val => { state.auditAction = val; renderAudit(); });
 bindSeg('utls-seg', val => { state.utlsFP = val; updateCamoPipeline(); });
 bindSeg('shaper-seg', val => { state.shaperProfile = val; });
+// V5: браузерный профиль экспортируется вместо/поверх legacy utlsFingerprint.
+bindSeg('cd-profile-seg', val => {
+  state.browserProfile = val;
+  const badge = document.getElementById('v5-profile-badge');
+  if (badge) badge.textContent = val;
+});
+bindSeg('cluster-role-seg', val => { state.clusterRole = val; });
 bindSeg('cd-transport-seg', val => {
   const pair = transportPairOf(val);
   state.cdnTransport = pair.transport;
@@ -503,7 +522,38 @@ function openUserDrawer(name = '') {
   document.getElementById('u-note').value = u ? (u.note || '') : '';
   document.getElementById('u-enabled').checked = u ? (u.enabled !== false) : true;
   document.getElementById('u-expire').value = (u && u.expires_at > 0) ? new Date(u.expires_at * 1000).toISOString().slice(0, 10) : '';
+  // V5: блок устройств (HWID) виден только у существующих клиентов.
+  const devBlock = document.getElementById('u-devices-block');
+  if (devBlock) {
+    devBlock.style.display = u ? '' : 'none';
+    if (u) loadDevices(u.name);
+  }
   document.getElementById('user-drawer').classList.remove('hidden');
+}
+
+// currentDrawerUserName — имя клиента из открытого drawer'а (действия по устройствам).
+function currentDrawerUserName() {
+  return document.getElementById('u-orig-name').value;
+}
+
+// loadDevices — список привязанных HWID (карточка клиента).
+async function loadDevices(name) {
+  const listEl = document.getElementById('u-devices-list');
+  if (!listEl) return;
+  try {
+    const { devices } = await api(`api/users/${encodeURIComponent(name)}/devices`);
+    listEl.textContent = (devices && devices.length) ? devices.map(h => `• ${h}`).join('\n') : '— (нет привязок или лимит выключен)';
+  } catch (err) { listEl.textContent = `— (${err.message})`; }
+}
+
+// resetDevices — сброс привязок HWID пользователя (POST devices/reset).
+async function resetDevices(name) {
+  if (!confirm(`Сбросить привязанные устройства клиента ${name}?`)) return;
+  try {
+    await api(`api/users/${encodeURIComponent(name)}/devices/reset`, { method: 'POST' });
+    toast(`Устройства ${name} сброшены`);
+    loadDevices(name);
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 function openBulkModal() { document.getElementById('bulk-modal').classList.remove('hidden'); }
@@ -609,8 +659,33 @@ async function openShareDrawer(name) {
     document.getElementById('share-sub').value = `${location.origin}${data.subPath}`;
     document.getElementById('share-json').value = JSON.stringify(data.clientJson, null, 2);
     document.getElementById('qr-img').src = data.qrDataUrl || '';
+    renderShareV5Params(data.vsmUri, data.clientJson || {});
     document.getElementById('share-drawer').classList.remove('hidden');
   } catch (err) { toast(err.message, 'err'); }
+}
+
+// renderShareV5Params — чипы активных стелс-опций V5 в экспортированной
+// ссылке/конфиге: пустая опция = выключена (совместимость с v2–v4).
+function renderShareV5Params(vsmUri, cj) {
+  const el = document.getElementById('share-v5-params');
+  if (!el) return;
+  const chips = [];
+  // Разбираем query надёжно: всё после первого '?'.
+  const qi = vsmUri.indexOf('?');
+  if (qi >= 0) {
+    for (const [k, v] of new URLSearchParams(vsmUri.slice(qi + 1))) {
+      if (['browserProfile', 'fp', 'host', 'ech', 'mtu', 'h3', 'chaff'].includes(k)) chips.push(`&${k}=${v}`);
+    }
+  }
+  if (cj.browserProfile) chips.push(`profile: ${cj.browserProfile}`);
+  if (cj.echEnabled) chips.push('ECH: on');
+  if (cj.hostHeader) chips.push(`fronting: ${cj.hostHeader}`);
+  if (cj.mtuHint) chips.push(`mtu: ${cj.mtuHint}`);
+  if (cj.backgroundChaff) chips.push('chaff: on');
+  if (cj.h3Decoy) chips.push('H3 decoy: on');
+  el.innerHTML = chips.length
+    ? chips.map(c => `<span class="chip-btn mono">${esc(c)}</span>`).join('')
+    : '<span class="sub">— (все опции V5 выключены)</span>';
 }
 
 function downloadClientJSON() {
@@ -825,6 +900,15 @@ async function loadTransport() {
 
     state.utlsFP = cd.utlsFingerprint || 'chrome';
     state.shaperProfile = cd.shaperProfile || 'balanced';
+    // V5: стелс-слой (профиль/ECH/fronting/MTU/chaff).
+    state.browserProfile = cd.browserProfile || 'chrome133';
+    document.querySelectorAll('#cd-profile-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.browserProfile));
+    const v5badge = document.getElementById('v5-profile-badge');
+    if (v5badge) v5badge.textContent = state.browserProfile;
+    document.getElementById('cd-ech-en').checked = !!cd.echEnabled;
+    document.getElementById('cd-host-header').value = cd.hostHeader || '';
+    document.getElementById('cd-mtu-hint').value = cd.mtuHint || 1380;
+    document.getElementById('cd-chaff-en').checked = !!cd.backgroundChaff;
     state.pqPublicKey = cd.pqPublicKey || '';
     state.cdnFallbackCount = (cd.fallbackBaseUrls || []).length;
     document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.utlsFP));
@@ -872,6 +956,12 @@ async function saveTransport() {
         clientDefaults: {
           utlsFingerprint: state.utlsFP,
           shaperProfile: state.shaperProfile || 'balanced',
+          // V5: стелс-слой (профиль фиксируется клиентом на сессию).
+          browserProfile: state.browserProfile || 'chrome133',
+          echEnabled: document.getElementById('cd-ech-en').checked,
+          hostHeader: document.getElementById('cd-host-header').value.trim(),
+          mtuHint: parseInt(document.getElementById('cd-mtu-hint').value, 10) || 1380,
+          backgroundChaff: document.getElementById('cd-chaff-en').checked,
           pqPublicKey: document.getElementById('cd-pq-en') && document.getElementById('cd-pq-en').checked ? (state.pqPublicKey || '') : '',
           transport: state.cdnTransport || 'xhttp',
           xhttpMode: state.cdnXHTTPMode || 'packet-up',
@@ -942,6 +1032,32 @@ async function loadSettings() {
     document.getElementById('set-server-pub').value = s.serverPubHex || '';
     const presetEl = document.getElementById('cd-preset-file');
     if (presetEl) presetEl.value = s.camouflagePresetFile || '';
+    // V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы, 2FA.
+    document.getElementById('set-adblock-en').checked = !!s.adblockEnabled;
+    document.getElementById('set-adblock-file').value = s.adblockListFile || '';
+    document.getElementById('set-max-unique-ips').value = s.maxUniqueIPs || 0;
+    document.getElementById('set-max-devices').value = s.maxDevices || 0;
+    state.clusterRole = s.clusterRole || 'standalone';
+    document.querySelectorAll('#cluster-role-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.clusterRole));
+    const roleTag = document.getElementById('cluster-role-tag');
+    if (roleTag) {
+      roleTag.textContent = state.clusterRole;
+      roleTag.className = 'tag ' + (state.clusterRole === 'standalone' ? 'info' : 'ok');
+    }
+    document.getElementById('set-cluster-peers').value = (s.clusterPeers || []).join('\n');
+    document.getElementById('set-cluster-secret').value = ''; // write-only: показываем только «задан»
+    const csHint = document.getElementById('set-cluster-secret');
+    if (csHint) csHint.placeholder = s.clusterSecretSet ? 'задан (введите новый для замены)' : '••••••••';
+    renderWebhookRows(s.alertWebhooks || []);
+    renderOutboundRows(s.outboundRules || []);
+    document.getElementById('set-backup-interval').value = s.backupIntervalHours || 0;
+    const bpEl = document.getElementById('set-backup-pass');
+    if (bpEl) bpEl.placeholder = s.backupPassphraseSet ? 'задан (введите новый для замены)' : '••••••••';
+    const totpTag = document.getElementById('totp-status-tag');
+    if (totpTag) {
+      totpTag.textContent = s.totpEnabled ? 'ВКЛЮЧЕНА' : 'ВЫКЛЮЧЕНА';
+      totpTag.className = 'tag ' + (s.totpEnabled ? 'ok' : 'warn');
+    }
     if (!document.getElementById('tls-gen-domains').value && s.publicDomain) {
       document.getElementById('tls-gen-domains').value = s.publicDomain.split(':')[0] + ', 127.0.0.1';
     }
@@ -969,10 +1085,164 @@ async function saveSettings() {
         tlsCertFile: document.getElementById('set-cert').value.trim(),
         tlsKeyFile: document.getElementById('set-key').value.trim(),
         camouflagePresetFile: (document.getElementById('cd-preset-file')?.value || '').trim(),
+        // V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы.
+        adblockEnabled: document.getElementById('set-adblock-en').checked,
+        adblockListFile: document.getElementById('set-adblock-file').value.trim(),
+        maxUniqueIPs: parseInt(document.getElementById('set-max-unique-ips').value, 10) || 0,
+        maxDevices: parseInt(document.getElementById('set-max-devices').value, 10) || 0,
+        outboundRules: collectOutboundRules(),
+        clusterRole: state.clusterRole || 'standalone',
+        clusterSecret: document.getElementById('set-cluster-secret').value,
+        clusterPeers: document.getElementById('set-cluster-peers').value.split('\n').map(s => s.trim()).filter(Boolean),
+        alertWebhooks: collectWebhooks(),
+        backupIntervalHours: parseInt(document.getElementById('set-backup-interval').value, 10) || 0,
+        backupPassphrase: document.getElementById('set-backup-pass').value,
       }),
     });
     toast('Правила маршрутизации и ACL применены (Hot-Reload)');
   } catch (err) { toast(err.message, 'err'); }
+}
+
+/* V5: вебхуки, outbound-правила, TOTP, аудит, бэкап-сейчас */
+
+// renderWebhookRows — редактор каналов алертов (telegram/discord/generic).
+function renderWebhookRows(hooks) {
+  const box = document.getElementById('webhook-rows');
+  if (!box) return;
+  box.innerHTML = '';
+  hooks.forEach(addWebhookRow);
+}
+
+function addWebhookRow(wh = {}) {
+  const box = document.getElementById('webhook-rows');
+  if (!box) return;
+  const div = document.createElement('div');
+  div.className = 'wh-row';
+  div.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:6px';
+  div.innerHTML = `
+    <select class="input wh-type mono" style="width:130px">
+      <option value="generic"${(wh.type || 'generic') === 'generic' ? ' selected' : ''}>generic</option>
+      <option value="telegram"${wh.type === 'telegram' ? ' selected' : ''}>telegram</option>
+      <option value="discord"${wh.type === 'discord' ? ' selected' : ''}>discord</option>
+    </select>
+    <input class="input mono wh-url" type="text" placeholder="https://hooks.../sendMessage?chat_id=..." value="${esc(wh.url || '')}" style="flex:1">
+    <button type="button" class="btn btn-danger btn-sm" data-act="remove-webhook">✕</button>`;
+  box.appendChild(div);
+}
+
+// collectWebhooks — каналы из DOM (пустые URL отбрасываются).
+function collectWebhooks() {
+  return Array.from(document.querySelectorAll('#webhook-rows .wh-row')).map(row => ({
+    type: row.querySelector('.wh-type').value,
+    url: row.querySelector('.wh-url').value.trim(),
+  })).filter(w => w.url);
+}
+
+// renderOutboundRows — редактор outbound-правил (домены -> SOCKS5-прокси).
+function renderOutboundRows(rules) {
+  const tbody = document.getElementById('outbound-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  rules.forEach(addOutboundRule);
+}
+
+function addOutboundRule(rule = {}) {
+  const tbody = document.getElementById('outbound-tbody');
+  if (!tbody) return;
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td><textarea class="textarea mono ob-domains" rows="2" placeholder="netflix.com&#10;*.hulu.com">${esc((rule.domains || []).join('\n'))}</textarea></td>
+    <td><input class="input mono ob-proxy" type="text" placeholder="socks5://127.0.0.1:40000" value="${esc(rule.proxy || '')}"></td>
+    <td><button class="btn btn-danger btn-sm" data-act="remove-outbound-rule">✕</button></td>`;
+  tbody.appendChild(tr);
+}
+
+// collectOutboundRules — правила из DOM (пустые прокси/домены отбрасываются).
+function collectOutboundRules() {
+  return Array.from(document.querySelectorAll('#outbound-tbody tr')).map(tr => ({
+    domains: tr.querySelector('.ob-domains').value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
+    proxy: tr.querySelector('.ob-proxy').value.trim(),
+  })).filter(r => r.proxy && r.domains.length);
+}
+
+/* V5: 2FA (TOTP) */
+
+// totpEnable — генерирует новый секрет, показывает QR + otpauth.
+async function totpEnable() {
+  try {
+    const res = await api('api/totp/setup', { method: 'POST', body: JSON.stringify({}) });
+    document.getElementById('totp-qr-img').src = res.qrDataUrl || '';
+    document.getElementById('totp-secret-view').textContent = res.secret || '';
+    document.getElementById('totp-setup-box').classList.remove('hidden');
+    document.getElementById('totp-code').value = '';
+    const tag = document.getElementById('totp-status-tag');
+    if (tag) { tag.textContent = 'ЖДЁТ ПОДТВЕРЖДЕНИЯ'; tag.className = 'tag warn'; }
+    toast('Секрет 2FA сгенерирован — отсканируйте QR и подтвердите кодом');
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+// totpDisable — выключает 2FA.
+async function totpDisable() {
+  if (!confirm('Выключить двухфакторную аутентификацию?')) return;
+  try {
+    await api('api/totp/setup', { method: 'POST', body: JSON.stringify({ disable: true }) });
+    document.getElementById('totp-setup-box').classList.add('hidden');
+    const tag = document.getElementById('totp-status-tag');
+    if (tag) { tag.textContent = 'ВЫКЛЮЧЕНА'; tag.className = 'tag warn'; }
+    toast('2FA выключена');
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+// totpVerify — проверка кода из приложения против секрета панели.
+async function totpVerify() {
+  try {
+    await api('api/totp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code: document.getElementById('totp-code').value.trim() }),
+    });
+    const tag = document.getElementById('totp-status-tag');
+    if (tag) { tag.textContent = 'ВКЛЮЧЕНА'; tag.className = 'tag ok'; }
+    document.getElementById('totp-setup-box').classList.add('hidden');
+    toast('2FA подтверждена: код из приложения принимается');
+  } catch (err) { toast('Код не принят: ' + err.message, 'err'); }
+}
+
+// backupNow — внеплановый зашифрованный бэкап (POST /api/backup/now).
+async function backupNow() {
+  try {
+    const res = await api('api/backup/now', { method: 'POST' });
+    toast(`Зашифрованный бэкап создан: ${res.file}`);
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+/* V5: Audit Log */
+async function loadAudit() {
+  try {
+    const { entries } = await api('api/audit?limit=300');
+    state.audit = entries || [];
+    renderAudit();
+  } catch {}
+}
+
+function renderAudit() {
+  const q = (document.getElementById('audit-search')?.value || '').trim().toLowerCase();
+  const rows = state.audit.filter(e => {
+    if (state.auditAction && e.action !== state.auditAction) return false;
+    if (q && !`${e.actor} ${e.target} ${e.ip} ${e.detail} ${e.action}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const tbody = document.getElementById('audit-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = rows.length
+    ? rows.map(e => `<tr>
+        <td class="mono sub">${fmtTime(e.ts)}</td>
+        <td class="mono">${esc(e.actor)}</td>
+        <td><span class="tag info">${esc(e.action)}</span></td>
+        <td class="mono">${esc(e.target || '—')}</td>
+        <td class="mono">${esc(e.ip || '—')}</td>
+        <td class="sub">${esc(e.detail || '')}</td>
+      </tr>`).join('')
+    : `<tr><td colspan="6" class="sub">Записей аудита нет</td></tr>`;
 }
 
 async function loadTLSInfo() {
@@ -1121,6 +1391,18 @@ const ACTS = {
   'download-json': () => downloadClientJSON(),
   'pq-generate': () => generatePQKeys(),
   'reload-core': () => reloadCoreConfig(),
+  // V5: 2FA, аудит, бэкапы, устройства, вебхуки, outbound-правила.
+  'totp-enable': () => totpEnable(),
+  'totp-disable': () => totpDisable(),
+  'totp-verify': () => totpVerify(),
+  'backup-now': () => backupNow(),
+  'load-audit': () => loadAudit(),
+  'load-devices': el => loadDevices(currentDrawerUserName()),
+  'reset-devices': el => resetDevices(currentDrawerUserName()),
+  'add-webhook': () => addWebhookRow(),
+  'remove-webhook': el => { const row = el.closest('.wh-row'); if (row) row.remove(); },
+  'add-outbound-rule': () => addOutboundRule(),
+  'remove-outbound-rule': el => { const tr = el.closest('tr'); if (tr) tr.remove(); },
 };
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');

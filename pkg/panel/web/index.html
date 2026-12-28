@@ -28,6 +28,10 @@
           <label for="login-pass">Пароль</label>
           <input id="login-pass" class="input" type="password" autocomplete="current-password" placeholder="Введите пароль" required>
         </div>
+        <div class="field hidden" id="field-totp">
+          <label for="login-totp">Код 2FA (TOTP)</label>
+          <input id="login-totp" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+        </div>
         <div id="login-error" class="alert-err hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Войти</button>
       </form>
@@ -505,6 +509,52 @@
             </div>
           </div>
 
+          <div class="panel cdn-card" id="v5-panel">
+            <div class="panel-head">
+              <div>
+                <h3>Стелс-слой VSM v5 (ECH · Профили · Fronting · MTU · Chaff)</h3>
+                <p class="sub">Отпечаток согласован по всем слоям: uTLS ClientHello + HTTP/2 SETTINGS (Akamai) + UA + Sec-CH-UA + порядок заголовков. Всё экспортируется в <code>vsm://</code>, QR и <code>client.json</code>.</p>
+              </div>
+              <span class="tag info" id="v5-profile-badge">chrome133</span>
+            </div>
+            <div class="field">
+              <label>Браузерный профиль (клиент фиксирует его на всю сессию — отпечаток не «скачет» внутри соединения)</label>
+              <div class="seg seg-wide" id="cd-profile-seg">
+                <button type="button" class="seg-btn active" data-val="chrome133">Chrome 133 (Рек.)</button>
+                <button type="button" class="seg-btn" data-val="firefox135">Firefox 135</button>
+                <button type="button" class="seg-btn" data-val="safari18">Safari 18</button>
+                <button type="button" class="seg-btn" data-val="random">Random (на сессию)</button>
+              </div>
+              <span class="hint">Firefox и Safari — без Sec-CH-UA; Safari ещё и без Sec-Fetch-*. Экспорт: &browserProfile=… (совместимо с v2–v4: старые конфиги игнорируют).</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Domain Fronting — HTTP Host/:authority (SNI остаётся на CDN)</label>
+                <input id="cd-host-header" class="input mono" type="text" placeholder="front.example.com (пусто = выкл)">
+                <span class="hint">TLS SNI всегда на домене CDN, Host и Origin — на фронтовом домене. Экспорт: &host=…</span>
+              </div>
+              <div class="field">
+                <label>MTU-хинт аплинка (байт, 1200–1500)</label>
+                <input id="cd-mtu-hint" class="input mono" type="number" min="1200" max="1500" value="1380">
+                <span class="hint">Порог слияния аплинка под MTU 4G/5G — чанки ложатся в MTU без IP-фрагментации. Экспорт: &mtu=…</span>
+              </div>
+            </div>
+            <div class="toggle-box">
+              <div>
+                <div class="toggle-title">ECH (Encrypted ClientHello) поверх DoH</div>
+                <div class="sub">SNI шифруется целиком; если у сервера нет ECH — мгновенный фоллбэк на обычный ClientHello (отказ кэшируется на 10 минут). Экспорт: &ech=1</div>
+              </div>
+              <label class="switch"><input id="cd-ech-en" type="checkbox"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-box">
+              <div>
+                <div class="toggle-title">Фоновый decoy-chaff в простое</div>
+                <div class="sub">1–2 лёгких GET сайта-приманки в простое дольше случайных 45–120 c — idle-туннель не выглядит мёртвым соединением. Экспорт: &chaff=1</div>
+              </div>
+              <label class="switch"><input id="cd-chaff-en" type="checkbox"><span class="slider"></span></label>
+            </div>
+          </div>
+
           <div class="grid-2">
             <div class="panel">
               <div class="panel-head">
@@ -701,6 +751,60 @@
               <textarea id="set-blocked-domains" class="textarea mono" rows="4" placeholder="*.ads.example.com&#10;telemetry.vendor.com"></textarea>
             </div>
           </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Edge AdBlock / Anti-Tracker (V5)</h3>
+                  <p class="sub">O(1)-блокировка рекламных и трекинговых доменов ДО net.Dial — на стороне сервера, трафик к трекеру вообще не покидает VPS</p>
+                </div>
+                <label class="switch"><input id="set-adblock-en" type="checkbox"><span class="slider"></span></label>
+              </div>
+              <div class="field">
+                <label>Свой список доменов (файл ДОБАВЛЯЕТ домены к встроенному списку трекеров)</label>
+                <input id="set-adblock-file" class="input mono" type="text" placeholder="configs/adblock.txt (пусто = только встроенный список)">
+                <span class="hint">Формат hosts: «0.0.0.0 ads.example.com», «||tracker.example^» или просто домен. Hot-reload списка без перезапуска.</span>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Анти-слив: подсети и устройства (V5)</h3>
+                  <p class="sub">Один PSK не раскладывается на толпу: считаем уникальные подсети /24 (IPv6 — /64) за скользящие 10 минут и привязку устройств по HWID к подписке</p>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Макс. уникальных подсетей / 10 мин на клиента (0 = выкл)</label>
+                  <input id="set-max-unique-ips" class="input mono" type="number" min="0" value="0">
+                  <span class="hint">Сверх лимита — отказ в новой сессии (счётчик vsm_iplimit_rejected_total).</span>
+                </div>
+                <div class="field">
+                  <label>Макс. устройств (HWID) на клиента для /sub (0 = выкл)</label>
+                  <input id="set-max-devices" class="input mono" type="number" min="0" value="0">
+                  <span class="hint">Подписка со сверхлимитом HWID получает 403. Сброс — в карточке клиента.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Outbound Rules — исходящая маршрутизация через SOCKS5 (WARP и др., V5)</h3>
+                <p class="sub">Перечисленные домены сервер отправляет через указанный SOCKS5-прокси (например, локальный WARP-socks для геоблоков), остальные — напрямую. SSRF-защита сохраняется полностью: приватные адресата режутся до прокси.</p>
+              </div>
+              <button class="btn btn-secondary btn-sm" data-act="add-outbound-rule">+ Правило</button>
+            </div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Домены (по одному на строку; *.site.com — с поддоменами)</th><th style="width:38%">SOCKS5-прокси</th><th style="width:46px"></th></tr></thead>
+                <tbody id="outbound-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
         <!-- ==================== TAB 7: LIVE LOGS ==================== -->
@@ -726,6 +830,35 @@
               <table class="tbl">
                 <thead><tr><th>Время</th><th>Уровень</th><th>Модуль</th><th>IP</th><th>Клиент</th><th>Сообщение</th></tr></thead>
                 <tbody id="logs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Audit Log (V5)</h3>
+                <p class="sub">Кто и что делал в панели: входы, CRUD клиентов, kick, конфиги, кластер, устройства, бэкапы</p>
+              </div>
+              <button class="btn btn-secondary btn-sm" data-act="load-audit">Обновить</button>
+            </div>
+            <div class="bar-left" style="margin-bottom:10px">
+              <div class="seg" id="audit-action-seg">
+                <button class="seg-btn active" data-val="">Все</button>
+                <button class="seg-btn" data-val="login">Входы</button>
+                <button class="seg-btn" data-val="user_add">Создания</button>
+                <button class="seg-btn" data-val="user_delete">Удаления</button>
+                <button class="seg-btn" data-val="kick">Kick</button>
+                <button class="seg-btn" data-val="config">Конфиги</button>
+                <button class="seg-btn" data-val="devices_reset">Устройства</button>
+                <button class="seg-btn" data-val="backup">Бэкапы</button>
+              </div>
+              <input id="audit-search" class="input sm" type="search" placeholder="Фильтр по IP, цели, деталям..." oninput="renderAudit()">
+            </div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Время</th><th>Кто</th><th>Действие</th><th>Цель</th><th>IP</th><th>Детали</th></tr></thead>
+                <tbody id="audit-tbody"></tbody>
               </table>
             </div>
           </div>
@@ -786,6 +919,96 @@
                   Восстановить из файла
                   <input id="backup-file" type="file" accept=".json" style="display:none" onchange="restoreBackup(this)">
                 </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Двухфакторная аутентификация (TOTP, V5)</h3>
+                  <p class="sub">RFC 6238, окно ±30 c: код из приложения-аутентификатора запрашивается при каждом входе в панель</p>
+                </div>
+                <span class="tag" id="totp-status-tag">…</span>
+              </div>
+              <div id="totp-setup-box" class="hidden" style="margin-bottom:12px">
+                <div class="qr-card" style="margin-bottom:10px">
+                  <img id="totp-qr-img" width="176" height="176" alt="2FA QR">
+                  <div class="qr-meta">
+                    <strong>Отсканируй в приложении-аутентификаторе</strong>
+                    <p class="sub mono" id="totp-secret-view">secret</p>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Код из приложения (подтверждение включения)</label>
+                  <div class="input-row">
+                    <input id="totp-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="000000">
+                    <button class="btn btn-primary btn-sm" data-act="totp-verify">Подтвердить</button>
+                  </div>
+                  <span class="hint">Пока код не подтверждён, считать 2FA включённой нельзя — проверь, что приложение показывает коды.</span>
+                </div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-primary btn-sm" data-act="totp-enable">Включить / обновить 2FA</button>
+                <button class="btn btn-danger btn-sm" data-act="totp-disable">Выключить 2FA</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Кластер и webhook-алерты (V5)</h3>
+                  <p class="sub">Master раздаёт дельты пользователей на edge-узлы (HMAC-SHA256 + anti-replay); алерты о волнах проб, квотах и сбоях — в Telegram/Discord/generic</p>
+                </div>
+                <span class="tag" id="cluster-role-tag">standalone</span>
+              </div>
+              <div class="field">
+                <label>Роль узла в кластере</label>
+                <div class="seg" id="cluster-role-seg">
+                  <button type="button" class="seg-btn active" data-val="standalone">Standalone</button>
+                  <button type="button" class="seg-btn" data-val="master">Master</button>
+                  <button type="button" class="seg-btn" data-val="edge">Edge</button>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Секрет кластера (HMAC; пусто = не менять)</label>
+                  <input id="set-cluster-secret" class="input mono" type="password" placeholder="••••••••">
+                </div>
+                <div class="field">
+                  <label>Edge-узлы для master (URL, по одному на строку)</label>
+                  <textarea id="set-cluster-peers" class="textarea mono" rows="2" placeholder="https://edge1.example.com"></textarea>
+                </div>
+              </div>
+              <div class="divider"></div>
+              <div class="panel-head" style="border:none;padding:0;margin-bottom:8px">
+                <div>
+                  <h3>Webhook-каналы</h3>
+                  <p class="sub">Дедупликация: один и тот же алерт не чаще раза в 5 минут</p>
+                </div>
+                <button class="btn btn-secondary btn-sm" data-act="add-webhook">+ Канал</button>
+              </div>
+              <div id="webhook-rows"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h3>Зашифрованные бэкапы по расписанию (V5)</h3>
+                <p class="sub">AES-256-GCM (ключ scrypt от passphrase) конфига в <code>configs/backups/</code>, ротация 14 последних; опционально отправка в Telegram / S3 PUT</p>
+              </div>
+              <button class="btn btn-primary btn-sm" data-act="backup-now">Сделать бэкап сейчас</button>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Интервал авто-бэкапа (часов, 0 = выкл)</label>
+                <input id="set-backup-interval" class="input mono" type="number" min="0" value="0">
+              </div>
+              <div class="field">
+                <label>Passphrase бэкапа (пусто = не менять; хранится только на сервере)</label>
+                <input id="set-backup-pass" class="input" type="password" placeholder="••••••••">
               </div>
             </div>
           </div>
@@ -852,6 +1075,14 @@
           <label>Заметка (для себя)</label>
           <input id="u-note" class="input" type="text" placeholder="Телефон / ПК / Друг">
         </div>
+        <div class="field" id="u-devices-block" style="display:none">
+          <label>Привязанные устройства (HWID, анти-слив V5)</label>
+          <div id="u-devices-list" class="mono sub" style="margin-bottom:6px">—</div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-ghost btn-sm" data-act="load-devices">Обновить</button>
+            <button type="button" class="btn btn-danger btn-sm" data-act="reset-devices">Сбросить устройства</button>
+          </div>
+        </div>
         <div class="toggle-box">
           <div><div class="toggle-title">Доступ включён</div></div>
           <label class="switch"><input id="u-enabled" type="checkbox" checked><span class="slider"></span></label>
@@ -890,6 +1121,10 @@
             <input id="share-uri" class="input mono" type="text" readonly>
             <button class="btn btn-secondary btn-sm" data-act="copy-input" data-val="share-uri">Копировать</button>
           </div>
+        </div>
+        <div class="field">
+          <label>Стелс-параметры V5 в ссылке (пусто = опция выключена, v2–v4 клиенты совместимы)</label>
+          <div id="share-v5-params" class="chip-wrap"><span class="sub">—</span></div>
         </div>
         <div class="field">
           <label>Ссылка подписки (автообновление)</label>

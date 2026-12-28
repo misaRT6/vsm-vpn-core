@@ -57,6 +57,14 @@ func (s *EdgeServer) ResetDevices(user string) {
 	d.ResetUser(user)
 }
 
+// BoundDevices — привязанные HWID пользователя (панель: карточка клиента).
+func (s *EdgeServer) BoundDevices(user string) []string {
+	s.cfgMu.RLock()
+	d := s.devices
+	s.cfgMu.RUnlock()
+	return d.ListUser(user)
+}
+
 // Bind — привязывает устройство к пользователю. Возврат:
 //   - ok=true  — устройство допущено (уже привязано или есть свободный слот);
 //   - ok=false — лимит maxDevices исчерпан (403 на /sub).

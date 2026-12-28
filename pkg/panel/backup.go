@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/scrypt"
@@ -48,7 +49,20 @@ type BackupManager struct {
 	targets    []BackupTarget
 	dir        string // backups/ рядом с configPath
 	client     *http.Client
+	// stop — закрытием гасит RunScheduler (настройки бэкапа меняются из
+	// панели hot-reload'ом: старый цикл обязан остановиться до нового).
+	stop     chan struct{}
+	stopOnce sync.Once
 }
+
+// closedBackupStop — заглушка для zero-value менеджеров (тестовые литералы):
+// «остановленный» канал, чтобы stopped() не инициализировал поле лениво —
+// тот вариант гонялся с Stop() (нашёл race-детектор).
+var closedBackupStop = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
 
 // NewBackupManager — dir пуст -> backups/ рядом с configPath.
 func NewBackupManager(configPath, passphrase string, intervalHours int, targets []BackupTarget) *BackupManager {
@@ -62,6 +76,7 @@ func NewBackupManager(configPath, passphrase string, intervalHours int, targets 
 		targets:    targets,
 		dir:        dir,
 		client:     &http.Client{Timeout: backupUploadTO},
+		stop:       make(chan struct{}), // создаётся жадно: ленивая инициализация — гонка
 	}
 }
 
@@ -71,18 +86,46 @@ func (b *BackupManager) Enabled() bool {
 }
 
 // RunScheduler — фоновый цикл по расписанию (горутина из New панели).
+// Останавливается Stop()'ом при замене менеджера новыми настройками
+// (hot-reapply из панели), иначе старый цикл продолжал бы бэкапить
+// по устаревшему passphrase/расписанию параллельно с новым.
 func (b *BackupManager) RunScheduler(getConfig func() vsm.ServerConfig) {
 	if !b.Enabled() {
 		return
 	}
 	for {
-		time.Sleep(time.Duration(b.intervalH) * time.Hour)
+		select {
+		case <-time.After(time.Duration(b.intervalH) * time.Hour):
+		case <-b.stopped():
+			return
+		}
 		cfg := getConfig()
 		if _, err := b.CreateNow(cfg); err != nil {
 			// Ошибка бэкапа не роняет панель — но и не проглатывается: в лог.
 			fmt.Fprintf(os.Stderr, "[vsm-panel] backup failed: %v\n", err)
 		}
 	}
+}
+
+// stopped — только чтение: канал создаётся жадно в NewBackupManager,
+// zero-value менеджеры получают заранее закрытый канал.
+func (b *BackupManager) stopped() <-chan struct{} {
+	if b.stop == nil {
+		return closedBackupStop
+	}
+	return b.stop
+}
+
+// Stop — останавливает фоновый цикл расписания (идемпотентно).
+func (b *BackupManager) Stop() {
+	if b == nil {
+		return
+	}
+	b.stopOnce.Do(func() {
+		if b.stop != nil {
+			close(b.stop)
+		}
+	})
 }
 
 // EncryptBackup — AES-256-GCM (scrypt ключ из passphrase). Чистая функция

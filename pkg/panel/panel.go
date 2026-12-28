@@ -122,12 +122,7 @@ func New(edge *vsm.EdgeServer, configPath string) (*Panel, error) {
 		return nil, aerr
 	}
 	p.audit = audit
-	p.cluster = NewClusterSync(ClusterRole(cfg.Panel.ClusterRole), cfg.Panel.ClusterSecret, cfg.Panel.ClusterPeers)
-	p.alerter = NewAlerter(cfg.Panel.AlertWebhooks)
-	p.backups = NewBackupManager(configPath, cfg.Panel.BackupPassphrase, cfg.Panel.BackupIntervalHours, cfg.Panel.BackupTargets)
-	if p.backups.Enabled() {
-		go p.backups.RunScheduler(func() vsm.ServerConfig { return edge.Config() })
-	}
+	p.applyPanelRuntimeConfigLocked(cfg)
 	return p, nil
 }
 
@@ -800,6 +795,14 @@ func (p *Panel) handleUserByName(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// V5 анти-слив: список привязанных устройств (карточка клиента).
+	if action == "devices" && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"devices": p.edge.BoundDevices(name),
+		})
+		return
+	}
+
 	if action == "reset" && r.Method == http.MethodPost {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1013,6 +1016,20 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 			// V4: пресет камуфляжа и токен /metrics.
 			"camouflagePresetFile": cfg.ClientDefaults.CamouflagePresetFile,
 			"metricsToken":         cfg.Panel.MetricsToken,
+			// V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы, 2FA.
+			// Секреты не возвращаются — только флаги «задан».
+			"adblockEnabled":      cfg.AdblockEnabled,
+			"adblockListFile":     cfg.AdblockListFile,
+			"maxUniqueIPs":        cfg.MaxUniqueIPs,
+			"maxDevices":          cfg.MaxDevices,
+			"outboundRules":       cfg.OutboundRules,
+			"clusterRole":         cfg.Panel.ClusterRole,
+			"clusterPeers":        cfg.Panel.ClusterPeers,
+			"clusterSecretSet":    cfg.Panel.ClusterSecret != "",
+			"alertWebhooks":       cfg.Panel.AlertWebhooks,
+			"backupIntervalHours": cfg.Panel.BackupIntervalHours,
+			"backupPassphraseSet": cfg.Panel.BackupPassphrase != "",
+			"totpEnabled":         cfg.Panel.TOTPEnabled,
 		})
 
 	case http.MethodPut:
@@ -1028,6 +1045,18 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 			// V4: пресет камуфляжа и токен /metrics.
 			CamouflagePresetFile string `json:"camouflagePresetFile"`
 			MetricsToken         string `json:"metricsToken"`
+			// V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы.
+			AdblockEnabled      bool               `json:"adblockEnabled"`
+			AdblockListFile     string             `json:"adblockListFile"`
+			MaxUniqueIPs        int                `json:"maxUniqueIPs"`
+			MaxDevices          int                `json:"maxDevices"`
+			OutboundRules       []vsm.OutboundRule `json:"outboundRules"`
+			ClusterRole         string             `json:"clusterRole"`
+			ClusterSecret       string             `json:"clusterSecret"`
+			ClusterPeers        []string           `json:"clusterPeers"`
+			AlertWebhooks       []vsm.AlertWebhook `json:"alertWebhooks"`
+			BackupIntervalHours int                `json:"backupIntervalHours"`
+			BackupPassphrase    string             `json:"backupPassphrase"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1048,10 +1077,29 @@ func (p *Panel) handleSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.TLSKeyFile = strings.TrimSpace(req.TLSKeyFile)
 		cfg.ClientDefaults.CamouflagePresetFile = strings.TrimSpace(req.CamouflagePresetFile)
 		cfg.Panel.MetricsToken = strings.TrimSpace(req.MetricsToken)
+		// V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы.
+		cfg.AdblockEnabled = req.AdblockEnabled
+		cfg.AdblockListFile = strings.TrimSpace(req.AdblockListFile)
+		cfg.MaxUniqueIPs = req.MaxUniqueIPs
+		cfg.MaxDevices = req.MaxDevices
+		cfg.OutboundRules = req.OutboundRules
+		cfg.Panel.ClusterRole = strings.TrimSpace(req.ClusterRole)
+		if s := strings.TrimSpace(req.ClusterSecret); s != "" {
+			cfg.Panel.ClusterSecret = s // write-only: пустое значение не затирает старый секрет
+		}
+		cfg.Panel.ClusterPeers = req.ClusterPeers
+		cfg.Panel.AlertWebhooks = req.AlertWebhooks
+		cfg.Panel.BackupIntervalHours = req.BackupIntervalHours
+		if s := strings.TrimSpace(req.BackupPassphrase); s != "" {
+			cfg.Panel.BackupPassphrase = s // write-only: не возвращается и не затирается пустотой
+		}
 		if err := p.saveConfigLocked(cfg); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// V5: пересоздаём рантайм-менеджеры под новые настройки (hot-reapply):
+		// старые cluster/alerter/backups держат устаревшие роль/каналы/расписание.
+		p.applyPanelRuntimeConfigLocked(cfg)
 		p.edge.AddLog("INFO", "PANEL", reqIP(r), "", "Updated server security & routing settings")
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 
@@ -1082,6 +1130,20 @@ func (p *Panel) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = p.audit.Record(cfgUsername(p), "kick", id, reqIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// applyPanelRuntimeConfigLocked — (пере)создание cluster/alerter/backups под
+// конфиг. Вызывается из New и из PUT /api/settings (hot-reapply), всегда под
+// p.mu: заменяемые менеджеры останавливаются, чтобы не осталось двух циклов
+// бэкапа или кластера со старыми настройками.
+func (p *Panel) applyPanelRuntimeConfigLocked(cfg vsm.ServerConfig) {
+	p.cluster = NewClusterSync(ClusterRole(cfg.Panel.ClusterRole), cfg.Panel.ClusterSecret, cfg.Panel.ClusterPeers)
+	p.alerter = NewAlerter(cfg.Panel.AlertWebhooks)
+	p.backups.Stop()
+	p.backups = NewBackupManager(p.configPath, cfg.Panel.BackupPassphrase, cfg.Panel.BackupIntervalHours, cfg.Panel.BackupTargets)
+	if p.backups.Enabled() {
+		go p.backups.RunScheduler(func() vsm.ServerConfig { return p.edge.Config() })
+	}
 }
 
 // pushClusterDelta — master пушит дельту пользователей на edge-узлы (фоном,
