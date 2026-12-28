@@ -10,6 +10,10 @@
 > [!WARNING]
 > **Дисклеймер:** это чистый вайб-код. Автор ни за что не отвечает — используйте исключительно на свой страх и риск («AS IS»). Были проведены серьёзные тестирования.
 
+> [!TIP]
+> - **Подробные гайды по настройке каждой функции:** [docs/README.md](docs/README.md) ([Установка и TLS](docs/01-install-and-deploy.md) · [CDN и Anti-DPI](docs/02-cdn-and-antidpi.md) · [Маскировка и пресеты](docs/03-camouflage-and-presets.md) · [Клиенты, ACL, 2FA, WARP](docs/04-clients-routing-security.md) · [Кластер, Prometheus, бэкапы, TG-бот](docs/05-cluster-monitoring-tgbot.md))
+> - **Один файл для любой ИИ (ChatGPT / Claude / Gemini / DeepSeek):** [`LLM_CONTEXT.md`](LLM_CONTEXT.md) — просто прикрепите его в чат, и нейросеть сразу будет знать всю архитектуру, конфиги, API и решения проблем VSM v5.
+
 ---
 
 ## Как это работает (простыми словами)

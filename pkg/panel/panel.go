@@ -48,11 +48,12 @@ type Panel struct {
 	certMgr  *DynamicCertManager
 	reloader func() error
 
-	// V5: аудит, кластер, алерты, бэкапы.
-	audit   *AuditLog
-	cluster *ClusterSync
-	alerter *Alerter
-	backups *BackupManager
+	// V5: аудит, кластер, алерты, бэкапы, двухфазная активация 2FA.
+	audit             *AuditLog
+	cluster           *ClusterSync
+	alerter           *Alerter
+	backups           *BackupManager
+	pendingTOTPSecret string
 }
 
 // New создаёт контроллер веб-панели управления VSM (3x-ui style).

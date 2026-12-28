@@ -63,8 +63,9 @@ func (p *Panel) handleBackupNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": name})
 }
 
-// handleTOTPSetup — POST /api/totp/setup: генерирует секрет TOTP, включает 2FA
-// и возвращает otpauth:// URI + QR data-url для приложения-аутентификатора.
+// handleTOTPSetup — POST /api/totp/setup: генерирует временный секрет TOTP
+// (в памяти, без включения 2FA до подтверждения валидным кодом в /api/totp/verify)
+// и возвращает otpauth:// URI + QR data-url. С disable=true выключает 2FA.
 func (p *Panel) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -81,6 +82,7 @@ func (p *Panel) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 	defer p.mu.Unlock()
 	cfg := p.edge.Config()
 	if req.Disable {
+		p.pendingTOTPSecret = ""
 		cfg.Panel.TOTPEnabled = false
 		cfg.Panel.TOTPSecret = ""
 		if err := p.saveConfigLocked(cfg); err != nil {
@@ -96,31 +98,28 @@ func (p *Panel) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cfg.Panel.TOTPEnabled = true
-	cfg.Panel.TOTPSecret = secret
-	if err := p.saveConfigLocked(cfg); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
+	// Сохраняем секрет только как pending: 2FA НЕ включится, пока админ
+	// не подтвердит его валидным 6-значным кодом в /api/totp/verify.
+	p.pendingTOTPSecret = secret
 	uri := TOTPProvisioningURI(secret, cfg.Panel.Username, "VSM Control")
 	qrDataURL := ""
 	if png, qerr := qrcode.Encode(uri, qrcode.Medium, 220); qerr == nil {
 		qrDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
 	}
-	_ = p.audit.Record(cfg.Panel.Username, "config", "totp", reqIP(r), "2FA enabled (TOTP)")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
-		"enabled":    true,
+		"enabled":    cfg.Panel.TOTPEnabled,
+		"pending":    true,
 		"secret":     secret,
 		"otpauthUri": uri,
 		"qrDataUrl":  qrDataURL,
 	})
 }
 
-// handleTOTPVerify — POST /api/totp/verify {code}: проверка кода из
-// приложения-аутентификатора против настроенного секрета. Используется UI
-// для подтверждения включения 2FA: пользователь сканирует QR и вводит код —
-// панель подтверждает, что секрет действительно работает, ДО доверия ему.
+// handleTOTPVerify — POST /api/totp/verify {code}: проверяет 6-значный код.
+// Если есть ожидающий подтверждения секрет (pendingTOTPSecret) и код верный —
+// только тогда включает 2FA и сохраняет секрет в server.json. При неверном коде
+// возвращает 401 и НЕ включает 2FA.
 func (p *Panel) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -133,13 +132,30 @@ func (p *Panel) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	cfg := p.edge.Config()
-	ok := cfg.Panel.TOTPEnabled && VerifyTOTP(cfg.Panel.TOTPSecret, req.Code, time.Now())
-	if !ok {
-		writeErr(w, http.StatusUnauthorized, "invalid TOTP code")
+	if p.pendingTOTPSecret != "" {
+		if !VerifyTOTP(p.pendingTOTPSecret, req.Code, time.Now()) {
+			writeErr(w, http.StatusUnauthorized, "неверный код TOTP — 2FA не включена")
+			return
+		}
+		cfg.Panel.TOTPEnabled = true
+		cfg.Panel.TOTPSecret = p.pendingTOTPSecret
+		p.pendingTOTPSecret = ""
+		if err := p.saveConfigLocked(cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = p.audit.Record(cfg.Panel.Username, "config", "totp", reqIP(r), "2FA enabled (TOTP verified)")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	if !cfg.Panel.TOTPEnabled || !VerifyTOTP(cfg.Panel.TOTPSecret, req.Code, time.Now()) {
+		writeErr(w, http.StatusUnauthorized, "неверный код TOTP")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true})
 }
 
 // parseIntSafe — atoi без паники; невалидное -> def.
