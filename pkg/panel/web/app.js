@@ -166,7 +166,7 @@ function switchTab(tab) {
   if (tab === 'camouflage') loadCamouflage();
   if (tab === 'transport') loadTransport();
   if (tab === 'routing') loadSettings();
-  if (tab === 'logs') loadLogs();
+  if (tab === 'logs') { loadLogs(); loadAudit(); }
   if (tab === 'system') { loadSettings(); loadTLSInfo(); }
 }
 
@@ -186,14 +186,28 @@ function bindSeg(containerId, cb) {
 bindSeg('client-filter-seg', val => { state.clientFilter = val; renderUsers(); });
 bindSeg('log-level-seg', val => { state.logLevel = val; loadLogs(); });
 bindSeg('audit-action-seg', val => { state.auditAction = val; renderAudit(); });
-bindSeg('utls-seg', val => { state.utlsFP = val; updateCamoPipeline(); });
-bindSeg('shaper-seg', val => { state.shaperProfile = val; });
-// V5: браузерный профиль экспортируется вместо/поверх legacy utlsFingerprint.
-bindSeg('cd-profile-seg', val => {
-  state.browserProfile = val;
+function browserToUtls(prof) {
+  if (prof === 'firefox135') return 'firefox';
+  if (prof === 'safari18') return 'safari';
+  if (prof === 'random') return 'random';
+  return 'chrome';
+}
+function setBrowserProfileUI(prof) {
+  state.browserProfile = prof || 'chrome133';
+  state.utlsFP = browserToUtls(state.browserProfile);
+  document.querySelectorAll('#cd-profile-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.browserProfile));
   const badge = document.getElementById('v5-profile-badge');
-  if (badge) badge.textContent = val;
-});
+  if (badge) badge.textContent = state.browserProfile;
+  updateCamoPipeline();
+}
+function setShaperUI(prof) {
+  state.shaperProfile = prof || 'balanced';
+  document.querySelectorAll('#shaper-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.shaperProfile));
+}
+
+bindSeg('shaper-seg', val => { state.shaperProfile = val; });
+// V5: браузерный профиль автоматически синхронизирует и legacy utlsFingerprint.
+bindSeg('cd-profile-seg', val => setBrowserProfileUI(val));
 bindSeg('cluster-role-seg', val => { state.clusterRole = val; });
 bindSeg('cd-transport-seg', val => {
   const pair = transportPairOf(val);
@@ -235,9 +249,19 @@ async function quickSetupStreaming() {
   } catch (err) { toast(err.message, 'err'); }
 }
 
+/* Пресет «Макс. стелс (ТСПУ)»: packet-up + Random браузер + stealth-шейпер + ECH + H3 Decoy + Chaff. */
 function applyOptimalDPI() {
-  state.utlsFP = 'chrome';
-  document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === 'chrome'));
+  const pair = transportPairOf('packet-up');
+  state.cdnTransport = pair.transport;
+  state.cdnXHTTPMode = pair.xhttpMode;
+  setCdnModeUI('packet-up');
+  document.getElementById('cd-pd-max').value = 55;
+  setBrowserProfileUI('random');
+  setShaperUI('stealth');
+  document.getElementById('cd-ech-en').checked = true;
+  document.getElementById('cd-h3-en').checked = true;
+  document.getElementById('cd-chaff-en').checked = true;
+  document.getElementById('cd-mtu-hint').value = 1380;
   document.getElementById('cd-pool').value = 4; document.getElementById('lbl-pool').textContent = '4';
   document.getElementById('cd-rot').value = 45; document.getElementById('lbl-rot').textContent = '45';
   document.getElementById('cd-doh').value = 'https://1.1.1.1/dns-query';
@@ -250,11 +274,33 @@ function applyOptimalDPI() {
   document.getElementById('cd-eco-min').value = 35;
   document.getElementById('cd-eco-max').value = 95;
   document.getElementById('cd-eco-pct').value = 3.0; document.getElementById('lbl-eco-pct').textContent = '3.0%';
-  updateCamoPipeline();
-  toast('Выставлены оптимальные настройки для ТСПУ/РФ — нажмите «Сохранить (Hot-Reload)»');
+  toast('Пресет «Макс. стелс (ТСПУ)» выставлен — нажмите «Сохранить (Hot-Reload)»');
 }
 
-/* Пресет «Оптимально под CDN (РФ)»: packet-up + ротация GET 45–55 c + TLS-фрагментация.
+/* Пресет «Прямой VPS (скорость)»: stream-one + Chrome 133 + shaper off + TLS-фрагментация. */
+function applyVPSFastPreset() {
+  const pair = transportPairOf('stream-one');
+  state.cdnTransport = pair.transport;
+  state.cdnXHTTPMode = pair.xhttpMode;
+  setCdnModeUI('stream-one');
+  setBrowserProfileUI('chrome133');
+  setShaperUI('off');
+  document.getElementById('cd-ech-en').checked = false;
+  document.getElementById('cd-h3-en').checked = false;
+  document.getElementById('cd-chaff-en').checked = false;
+  document.getElementById('cd-mtu-hint').value = 1420;
+  document.getElementById('cd-pool').value = 4; document.getElementById('lbl-pool').textContent = '4';
+  document.getElementById('cd-rot').value = 60; document.getElementById('lbl-rot').textContent = '60';
+  document.getElementById('cd-frag-en').checked = true;
+  document.getElementById('cd-frag-lmin').value = 120;
+  document.getElementById('cd-frag-lmax').value = 220;
+  document.getElementById('cd-frag-imin').value = 2;
+  document.getElementById('cd-frag-imax').value = 6;
+  document.getElementById('cd-eco-en').checked = true;
+  toast('Пресет «Прямой VPS (скорость)» выставлен — нажмите «Сохранить (Hot-Reload)»');
+}
+
+/* Пресет «Через CDN (РФ)»: packet-up + ротация GET 45–55 c + Chrome 133 + balanced + TLS-фрагментация.
    Готов под буферизирующие CDN: Яндекс CDN / Gcore, TurboFlair, CDNvideo, cdnnow!. */
 function applyCDNRFPreset() {
   const pair = transportPairOf('packet-up');
@@ -262,16 +308,19 @@ function applyCDNRFPreset() {
   state.cdnXHTTPMode = pair.xhttpMode;
   setCdnModeUI('packet-up');
   document.getElementById('cd-pd-max').value = 55;
-  document.getElementById('tr-pd-max').value = 55;
-  state.utlsFP = 'chrome';
-  document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === 'chrome'));
+  setBrowserProfileUI('chrome133');
+  setShaperUI('balanced');
+  document.getElementById('cd-ech-en').checked = false;
+  document.getElementById('cd-h3-en').checked = false;
+  document.getElementById('cd-chaff-en').checked = true;
+  document.getElementById('cd-mtu-hint').value = 1380;
   document.getElementById('cd-frag-en').checked = true;
   document.getElementById('cd-frag-lmin').value = 120;
   document.getElementById('cd-frag-lmax').value = 220;
   document.getElementById('cd-frag-imin').value = 1;
   document.getElementById('cd-frag-imax').value = 3;
-  updateCamoPipeline();
-  toast('Пресет «Оптимально под CDN (РФ)» выставлен — добавьте резервные CDN-домены и нажмите «Сохранить»');
+  document.getElementById('cd-eco-en').checked = true;
+  toast('Пресет «Через CDN (РФ)» выставлен — при желании добавьте резервные CDN и нажмите «Сохранить»');
 }
 
 async function loadAllInitial() {
@@ -890,29 +939,24 @@ async function loadTransport() {
     document.getElementById('tr-win').value = tr.yamuxWindowMb || 4;
     document.getElementById('tr-hs-timeout').value = tr.handshakeTimeoutSec || 15;
     document.getElementById('tr-udp-timeout').value = tr.udpSessionTimeoutSec || 90;
-    document.getElementById('tr-pd-max').value = tr.packetDownlinkMaxSec || 55;
 
     setCdnModeUI(cdnModeOf(cd.transport, cd.xhttpMode));
     state.cdnTransport = cd.transport || 'xhttp';
     state.cdnXHTTPMode = cd.xhttpMode || 'packet-up';
     document.getElementById('cd-fallback').value = (cd.fallbackBaseUrls || []).join(', ');
-    document.getElementById('cd-pd-max').value = cd.packetDownlinkMaxSec || 55;
+    document.getElementById('cd-pd-max').value = cd.packetDownlinkMaxSec || tr.packetDownlinkMaxSec || 55;
 
-    state.utlsFP = cd.utlsFingerprint || 'chrome';
-    state.shaperProfile = cd.shaperProfile || 'balanced';
-    // V5: стелс-слой (профиль/ECH/fronting/MTU/chaff).
-    state.browserProfile = cd.browserProfile || 'chrome133';
-    document.querySelectorAll('#cd-profile-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.browserProfile));
-    const v5badge = document.getElementById('v5-profile-badge');
-    if (v5badge) v5badge.textContent = state.browserProfile;
+    setBrowserProfileUI(cd.browserProfile || 'chrome133');
+    setShaperUI(cd.shaperProfile || 'balanced');
     document.getElementById('cd-ech-en').checked = !!cd.echEnabled;
+    document.getElementById('cd-h3-en').checked = !!cd.h3Decoy;
     document.getElementById('cd-host-header').value = cd.hostHeader || '';
     document.getElementById('cd-mtu-hint').value = cd.mtuHint || 1380;
     document.getElementById('cd-chaff-en').checked = !!cd.backgroundChaff;
+    const presetEl = document.getElementById('cd-preset-file');
+    if (presetEl) presetEl.value = cd.camouflagePresetFile || '';
     state.pqPublicKey = cd.pqPublicKey || '';
     state.cdnFallbackCount = (cd.fallbackBaseUrls || []).length;
-    document.querySelectorAll('#utls-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.utlsFP));
-    document.querySelectorAll('#shaper-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === state.shaperProfile));
     const pqEn = document.getElementById('cd-pq-en');
     if (pqEn) pqEn.checked = !!state.pqPublicKey;
     const pqView = document.getElementById('pq-pub-view');
@@ -940,6 +984,7 @@ async function loadTransport() {
 }
 
 async function saveTransport() {
+  const pdMax = parseInt(document.getElementById('cd-pd-max').value, 10) || 55;
   try {
     await api('api/transport', {
       method: 'PUT',
@@ -951,22 +996,24 @@ async function saveTransport() {
           yamuxWindowMb: parseInt(document.getElementById('tr-win').value, 10) || 4,
           handshakeTimeoutSec: parseInt(document.getElementById('tr-hs-timeout').value, 10) || 15,
           udpSessionTimeoutSec: parseInt(document.getElementById('tr-udp-timeout').value, 10) || 90,
-          packetDownlinkMaxSec: parseInt(document.getElementById('tr-pd-max').value, 10) || 55,
+          packetDownlinkMaxSec: pdMax,
         },
         clientDefaults: {
-          utlsFingerprint: state.utlsFP,
+          utlsFingerprint: browserToUtls(state.browserProfile || 'chrome133'),
           shaperProfile: state.shaperProfile || 'balanced',
           // V5: стелс-слой (профиль фиксируется клиентом на сессию).
           browserProfile: state.browserProfile || 'chrome133',
           echEnabled: document.getElementById('cd-ech-en').checked,
+          h3Decoy: document.getElementById('cd-h3-en').checked,
           hostHeader: document.getElementById('cd-host-header').value.trim(),
           mtuHint: parseInt(document.getElementById('cd-mtu-hint').value, 10) || 1380,
           backgroundChaff: document.getElementById('cd-chaff-en').checked,
+          camouflagePresetFile: (document.getElementById('cd-preset-file')?.value || '').trim(),
           pqPublicKey: document.getElementById('cd-pq-en') && document.getElementById('cd-pq-en').checked ? (state.pqPublicKey || '') : '',
           transport: state.cdnTransport || 'xhttp',
           xhttpMode: state.cdnXHTTPMode || 'packet-up',
           fallbackBaseUrls: document.getElementById('cd-fallback').value.split(',').map(s => s.trim()).filter(Boolean),
-          packetDownlinkMaxSec: parseInt(document.getElementById('cd-pd-max').value, 10) || 55,
+          packetDownlinkMaxSec: pdMax,
           poolSize: parseInt(document.getElementById('cd-pool').value, 10) || 4,
           rotationMinutes: parseInt(document.getElementById('cd-rot').value, 10) || 45,
           dohServer: document.getElementById('cd-doh').value.trim(),
@@ -1032,6 +1079,8 @@ async function loadSettings() {
     document.getElementById('set-server-pub').value = s.serverPubHex || '';
     const presetEl = document.getElementById('cd-preset-file');
     if (presetEl) presetEl.value = s.camouflagePresetFile || '';
+    const mtEl = document.getElementById('set-metrics-token');
+    if (mtEl) mtEl.value = s.metricsToken || '';
     // V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы, 2FA.
     document.getElementById('set-adblock-en').checked = !!s.adblockEnabled;
     document.getElementById('set-adblock-file').value = s.adblockListFile || '';
@@ -1085,6 +1134,7 @@ async function saveSettings() {
         tlsCertFile: document.getElementById('set-cert').value.trim(),
         tlsKeyFile: document.getElementById('set-key').value.trim(),
         camouflagePresetFile: (document.getElementById('cd-preset-file')?.value || '').trim(),
+        metricsToken: (document.getElementById('set-metrics-token')?.value || '').trim(),
         // V5: AdBlock, анти-слив, outbound-правила, кластер, вебхуки, бэкапы.
         adblockEnabled: document.getElementById('set-adblock-en').checked,
         adblockListFile: document.getElementById('set-adblock-file').value.trim(),
@@ -1099,8 +1149,16 @@ async function saveSettings() {
         backupPassphrase: document.getElementById('set-backup-pass').value,
       }),
     });
-    toast('Правила маршрутизации и ACL применены (Hot-Reload)');
+    toast('Настройки сервера и ACL применены (Hot-Reload)');
   } catch (err) { toast(err.message, 'err'); }
+}
+
+function genMetricsToken() {
+  const arr = new Uint8Array(24); crypto.getRandomValues(arr);
+  const tok = Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+  const el = document.getElementById('set-metrics-token');
+  if (el) el.value = tok;
+  toast('Токен сгенерирован — нажмите «Сохранить настройки»');
 }
 
 /* V5: вебхуки, outbound-правила, TOTP, аудит, бэкап-сейчас */
@@ -1380,12 +1438,15 @@ const ACTS = {
   'add-asset': el => addAssetPath(el.dataset.val),
   'remove-page-row': el => { const tr = el.closest('tr'); if (tr) tr.remove(); updateCamoPipeline(); },
   'cdn-rf-preset': () => applyCDNRFPreset(),
+  'vps-fast-preset': () => applyVPSFastPreset(),
   'dpi-optimal': () => applyOptimalDPI(),
   'save-transport': () => saveTransport(),
   'load-sessions': () => loadSessions(),
   'load-logs': () => loadLogs(),
   'toggle-log-pause': () => toggleLogPause(),
   'save-settings': () => saveSettings(),
+  'add-blocked-port': el => addBlockedPort(Number(el.dataset.val)),
+  'gen-metrics-token': () => genMetricsToken(),
   'copy-input': el => copyText(document.getElementById(el.dataset.val).value),
   'gen-tls': () => generateTLSCert(),
   'download-json': () => downloadClientJSON(),

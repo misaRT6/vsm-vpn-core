@@ -423,88 +423,43 @@
         <section id="tab-transport" class="tab-panel">
           <div class="bar">
             <div class="bar-left">
-              <span class="sub">Управляет тем, как трафик выглядит для ТСПУ и DPI. Все настройки автоматически попадают в <code>client.json</code>.</span>
+              <span class="sub">Выберите готовый пресет в 1 клик или настройте вручную. Всё сразу попадает в <code>vsm://</code>, QR и <code>client.json</code>.</span>
             </div>
             <div class="bar-right">
-              <button class="btn btn-secondary btn-sm" data-act="cdn-rf-preset" title="Готовый профиль под буферизирующие CDN РФ: packet-up + ротация GET 45–55 c">Оптимально под CDN (РФ)</button>
-              <button class="btn btn-secondary btn-sm" data-act="dpi-optimal">Оптимально для ТСПУ / РФ</button>
+              <button class="btn btn-secondary btn-sm" data-act="cdn-rf-preset" title="Готовый профиль под буферизирующие CDN РФ: packet-up + ротация GET 45–55 c + Chrome 133">Через CDN (РФ)</button>
+              <button class="btn btn-secondary btn-sm" data-act="vps-fast-preset" title="Прямое подключение к VPS без CDN: stream-one + максимальная скорость">Прямой VPS (скорость)</button>
+              <button class="btn btn-secondary btn-sm" data-act="dpi-optimal" title="Максимальная маскировка: packet-up + Random браузер + stealth-шейпер + ECH + H3 Decoy + Chaff">Макс. стелс (ТСПУ)</button>
               <button class="btn btn-primary" data-act="save-transport">Сохранить (Hot-Reload)</button>
-            </div>
-          </div>
-
-          <div class="panel cdn-card" id="v4-panel">
-            <div class="panel-head">
-              <div>
-                <h3>Post-Quantum · Shaper · Пресет камуфляжа (V4)</h3>
-                <p class="sub">Гибрид X25519 + ML-KEM-768, адаптивный ML-DPI шейпер и внешний JSON-пресет визитов. Всё автоматически попадает в <code>vsm://</code>, QR, <code>client.json</code> и <code>/sub/&lt;token&gt;</code>.</p>
-              </div>
-              <label class="switch" title="PQ-гибридный handshake">
-                <input id="cd-pq-en" type="checkbox">
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div class="grid-2">
-              <div class="field">
-                <label>Post-Quantum (X25519 + ML-KEM-768)</label>
-                <div class="input-row">
-                  <input id="pq-pub-view" class="input mono" type="text" readonly placeholder="PQ-ключ не сгенерирован">
-                  <button class="btn btn-primary btn-sm" data-act="pq-generate">Сгенерировать PQ-ключи</button>
-                </div>
-                <span class="hint">Ротация ключей применяется мгновенно (Hot-Reload): новые профили получают &pq=&lt;base64url&gt;, старые v2-клиенты продолжают работать по классике.</span>
-              </div>
-              <div class="field">
-                <label>ML-DPI Shaper</label>
-                <div class="seg" id="shaper-seg">
-                  <button type="button" class="seg-btn" data-val="off">off</button>
-                  <button type="button" class="seg-btn active" data-val="balanced">balanced</button>
-                  <button type="button" class="seg-btn" data-val="stealth">stealth</button>
-                </div>
-                <span class="hint">Профиль коалесинга аплинка и burst-shaping даунлинка. Экспортируется как &shaper=...</span>
-              </div>
-            </div>
-            <div class="grid-2">
-              <div class="field">
-                <label>camouflagePresetFile (внешний JSON-пресет)</label>
-                <input id="cd-preset-file" class="input mono" type="text" placeholder="/etc/vsm/presets/streaming.json">
-                <span class="hint">Взвешенный Марковский обход (entry_weights → pages → transitions), human_pauses_ms, header_sets с подстановками {origin}/{referer_path}/{login}. Битый файл — мягкий фоллбэк на встроенный профиль.</span>
-              </div>
-              <div class="field">
-                <label>Горячая перезагрузка (без разрыва сессий)</label>
-                <div class="input-row">
-                  <button class="btn btn-secondary btn-sm" data-act="reload-core">Reload TLS/Config</button>
-                  <span class="hint" id="reload-hint">SIGHUP или кнопка: конфиг + TLS-сертификат перечитываются на лету, живые потоки не рвутся.</span>
-                </div>
-              </div>
             </div>
           </div>
 
           <div class="panel cdn-card" id="cdn-panel">
             <div class="panel-head">
               <div>
-                <h3>Транспорт и Multi-CDN</h3>
-                <p class="sub">Режим туннеля и резервные CDN-домены. При падении основного CDN клиент сам уходит на резервный — каждый раз с натуральным «заходом» на сайт перед подъёмом туннеля.</p>
+                <h3>1. Транспорт и Multi-CDN</h3>
+                <p class="sub">Как данные идут до сервера. Для CDN в РФ выбирайте <b>packet-up</b>, для прямого VPS — <b>stream-one</b>.</p>
               </div>
               <span class="tag ok" id="cdn-mode-badge">packet-up</span>
             </div>
             <div class="field">
               <label>Режим транспорта</label>
               <div class="seg seg-wide" id="cd-transport-seg">
-                <button type="button" class="seg-btn" data-val="stream-one">XHTTP · stream-one</button>
-                <button type="button" class="seg-btn active" data-val="packet-up">XHTTP · packet-up</button>
-                <button type="button" class="seg-btn" data-val="wss">WSS</button>
+                <button type="button" class="seg-btn" data-val="stream-one">XHTTP · stream-one (прямой VPS)</button>
+                <button type="button" class="seg-btn active" data-val="packet-up">XHTTP · packet-up (для CDN)</button>
+                <button type="button" class="seg-btn" data-val="wss">WSS (резерв без H2)</button>
               </div>
               <span class="hint" id="cd-transport-hint">packet-up — серия независимых POST + длинный GET: проходит через буферизирующие CDN (Яндекс CDN, CDNvideo, TurboFlair, cdnnow!, Cloudflare).</span>
             </div>
             <div class="grid-2">
               <div class="field">
                 <label>Резервные CDN-домены (Multi-CDN, через запятую)</label>
-                <textarea id="cd-fallback" class="input mono" rows="3" placeholder="https://cdn1.example.ru, https://cdn2.example.com"></textarea>
-                <span class="hint">Основной домен берётся из адреса панели. Порядок = приоритет переключения.</span>
+                <textarea id="cd-fallback" class="input mono" rows="2" placeholder="https://cdn1.example.ru, https://cdn2.example.com"></textarea>
+                <span class="hint">При падении основного домена клиент сам переключится на резервный. Пусто = только основной домен.</span>
               </div>
               <div class="field">
                 <label>Ротация downlink-GET, макс (сек)</label>
                 <input id="cd-pd-max" class="input mono" type="number" min="45" max="90" value="55">
-                <span class="hint">Фактический срок GET случаен в 45–55 c (под 60s origin timeout Яндекс CDN / CDNvideo / cdnnow!). До 90 c под Cloudflare.</span>
+                <span class="hint">Оставьте <b>55</b> для российских CDN (у них таймаут 60 с). Для Cloudflare можно до 90 с.</span>
               </div>
             </div>
           </div>
@@ -512,46 +467,90 @@
           <div class="panel cdn-card" id="v5-panel">
             <div class="panel-head">
               <div>
-                <h3>Стелс-слой VSM v5 (ECH · Профили · Fronting · MTU · Chaff)</h3>
-                <p class="sub">Отпечаток согласован по всем слоям: uTLS ClientHello + HTTP/2 SETTINGS (Akamai) + UA + Sec-CH-UA + порядок заголовков. Всё экспортируется в <code>vsm://</code>, QR и <code>client.json</code>.</p>
+                <h3>2. Браузерный отпечаток и стелс-слой (VSM v5)</h3>
+                <p class="sub">Один согласованный отпечаток на всю сессию: uTLS ClientHello + HTTP/2 SETTINGS (Akamai) + заголовки. Если не уверены — оставьте значения по умолчанию.</p>
               </div>
               <span class="tag info" id="v5-profile-badge">chrome133</span>
             </div>
             <div class="field">
-              <label>Браузерный профиль (клиент фиксирует его на всю сессию — отпечаток не «скачет» внутри соединения)</label>
+              <label>Браузерный профиль (TLS + HTTP/2 + заголовки)</label>
               <div class="seg seg-wide" id="cd-profile-seg">
                 <button type="button" class="seg-btn active" data-val="chrome133">Chrome 133 (Рек.)</button>
                 <button type="button" class="seg-btn" data-val="firefox135">Firefox 135</button>
                 <button type="button" class="seg-btn" data-val="safari18">Safari 18</button>
-                <button type="button" class="seg-btn" data-val="random">Random (на сессию)</button>
+                <button type="button" class="seg-btn" data-val="random">Случайный на сессию</button>
               </div>
-              <span class="hint">Firefox и Safari — без Sec-CH-UA; Safari ещё и без Sec-Fetch-*. Экспорт: &browserProfile=… (совместимо с v2–v4: старые конфиги игнорируют).</span>
+              <span class="hint">Автоматически выставляет и legacy uTLS для старых клиентов. Внутри одной сессии отпечаток не «скачет».</span>
             </div>
             <div class="grid-2">
               <div class="field">
-                <label>Domain Fronting — HTTP Host/:authority (SNI остаётся на CDN)</label>
-                <input id="cd-host-header" class="input mono" type="text" placeholder="front.example.com (пусто = выкл)">
-                <span class="hint">TLS SNI всегда на домене CDN, Host и Origin — на фронтовом домене. Экспорт: &host=…</span>
+                <label>Domain Fronting — HTTP Host (необязательно)</label>
+                <input id="cd-host-header" class="input mono" type="text" placeholder="Оставьте пустым, если не используете">
+                <span class="hint">TLS SNI остаётся на домене CDN, а Host/Origin подставляются из этого поля.</span>
               </div>
               <div class="field">
                 <label>MTU-хинт аплинка (байт, 1200–1500)</label>
                 <input id="cd-mtu-hint" class="input mono" type="number" min="1200" max="1500" value="1380">
-                <span class="hint">Порог слияния аплинка под MTU 4G/5G — чанки ложатся в MTU без IP-фрагментации. Экспорт: &mtu=…</span>
+                <span class="hint">1380 — оптимум для мобильных сетей 4G/5G (без IP-фрагментации).</span>
               </div>
             </div>
             <div class="toggle-box">
               <div>
                 <div class="toggle-title">ECH (Encrypted ClientHello) поверх DoH</div>
-                <div class="sub">SNI шифруется целиком; если у сервера нет ECH — мгновенный фоллбэк на обычный ClientHello (отказ кэшируется на 10 минут). Экспорт: &ech=1</div>
+                <div class="sub">Шифрует SNI целиком. Если у CDN нет ECH — клиент сам мгновенно откатится на обычный TLS.</div>
               </div>
               <label class="switch"><input id="cd-ech-en" type="checkbox"><span class="slider"></span></label>
             </div>
             <div class="toggle-box">
               <div>
+                <div class="toggle-title">HTTP/3 (QUIC) Decoy</div>
+                <div class="sub">Часть фоновых запросов приманки идёт по HTTP/3 (если сервер/CDN не поддерживает QUIC — мягкий фоллбэк на H2).</div>
+              </div>
+              <label class="switch"><input id="cd-h3-en" type="checkbox"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-box">
+              <div>
                 <div class="toggle-title">Фоновый decoy-chaff в простое</div>
-                <div class="sub">1–2 лёгких GET сайта-приманки в простое дольше случайных 45–120 c — idle-туннель не выглядит мёртвым соединением. Экспорт: &chaff=1</div>
+                <div class="sub">Когда VPN простаивает дольше 45–120 с, шлёт 1–2 лёгких GET на приманку, чтобы канал не выглядел «мёртвым».</div>
               </div>
               <label class="switch"><input id="cd-chaff-en" type="checkbox"><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="panel cdn-card" id="v4-panel">
+            <div class="panel-head">
+              <div>
+                <h3>3. Post-Quantum, ML-DPI Shaper и пресет визитов</h3>
+                <p class="sub">Постквантовый обмен ключами (X25519 + ML-KEM-768), сглаживание пакетов и внешний Марковский пресет сайта.</p>
+              </div>
+              <label class="switch" title="Включить Post-Quantum в новых ссылках vsm://">
+                <input id="cd-pq-en" type="checkbox">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label>Post-Quantum публичный ключ (ML-KEM-768)</label>
+                <div class="input-row">
+                  <input id="pq-pub-view" class="input mono" type="text" readonly placeholder="Не сгенерирован — нажмите кнопку справа">
+                  <button class="btn btn-primary btn-sm" data-act="pq-generate">Сгенерировать PQ</button>
+                </div>
+                <span class="hint">Включите тумблер сверху и сгенерируйте ключ — новые ссылки получат <code>&pq=...</code>, старые клиенты продолжат работать.</span>
+              </div>
+              <div class="field">
+                <label>ML-DPI Shaper (сглаживание размеров пакетов)</label>
+                <div class="seg" id="shaper-seg">
+                  <button type="button" class="seg-btn" data-val="off">Выкл (макс. скорость)</button>
+                  <button type="button" class="seg-btn active" data-val="balanced">Balanced (рек.)</button>
+                  <button type="button" class="seg-btn" data-val="stealth">Stealth (макс. скрытность)</button>
+                </div>
+                <span class="hint"><code>balanced</code> — лучший баланс скорости и скрытности; <code>stealth</code> сильнее выравнивает всплески трафика.</span>
+              </div>
+            </div>
+            <div class="field">
+              <label>Внешний JSON-пресет камуфляжа (необязательно)</label>
+              <input id="cd-preset-file" class="input mono" type="text" placeholder="Оставьте пустым для встроенного профиля или укажите путь к .json">
+              <span class="hint">Марковский пресет переходов (entry_weights → pages → transitions). Сохраняется прямо этой кнопкой «Сохранить».</span>
             </div>
           </div>
 
@@ -559,41 +558,32 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3>Отпечаток браузера (JA3 / JA4 uTLS)</h3>
-                  <p class="sub">Под какой реальный браузер маскировать TLS ClientHello</p>
+                  <h3>4. Подключение, пул и DNS</h3>
+                  <p class="sub">Скорость, авто-ротация сессий и защита DNS на клиенте</p>
                 </div>
-              </div>
-              <div class="field">
-                <div class="seg" id="utls-seg">
-                  <button type="button" class="seg-btn active" data-val="chrome">Chrome (Рек.)</button>
-                  <button type="button" class="seg-btn" data-val="firefox">Firefox</button>
-                  <button type="button" class="seg-btn" data-val="safari">Safari</button>
-                  <button type="button" class="seg-btn" data-val="edge">Edge</button>
-                  <button type="button" class="seg-btn" data-val="ios">iOS</button>
-                  <button type="button" class="seg-btn" data-val="random">Random</button>
-                </div>
-                <span class="hint">Chrome включает реальные GREASE-расширения и ALPN <code>h2</code>/<code>http/1.1</code> — полностью отличается от Go TLS.</span>
               </div>
               <div class="grid-2">
                 <div class="field">
                   <label>Параллельных каналов (Pool): <b class="mono" id="lbl-pool">4</b></label>
                   <input id="cd-pool" class="range" type="range" min="1" max="8" value="4" oninput="document.getElementById('lbl-pool').textContent=this.value">
-                  <span class="hint">Больше каналов = выше скорость на тяжёлых сайтах.</span>
+                  <span class="hint">4 канала — оптимально. Больше = быстрее тяжёлые сайты.</span>
                 </div>
                 <div class="field">
-                  <label>Переподключение каждые: <b class="mono" id="lbl-rot">45</b> мин</label>
+                  <label>Ротация сессии каждые: <b class="mono" id="lbl-rot">45</b> мин</label>
                   <input id="cd-rot" class="range" type="range" min="10" max="180" step="5" value="45" oninput="document.getElementById('lbl-rot').textContent=this.value">
-                  <span class="hint">Ломает детекцию «вечных» VPN-сессий.</span>
+                  <span class="hint">Обновляет туннель, чтобы не было «вечных» соединений.</span>
                 </div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label>DNS-over-HTTPS (защита от подмены DNS)</label>
+                  <label>DNS-over-HTTPS (DoH)</label>
                   <input id="cd-doh" class="input mono" type="text" placeholder="https://1.1.1.1/dns-query">
+                  <span class="hint">Защищает от подмены DNS провайдером.</span>
                 </div>
                 <div class="field">
-                  <label>Прямой IP сервера (если домен заблокирован по DNS)</label>
-                  <input id="cd-edge-ip" class="input mono" type="text" placeholder="Оставь пустым для авто-DNS">
+                  <label>Прямой IP сервера (если DNS заблокирован)</label>
+                  <input id="cd-edge-ip" class="input mono" type="text" placeholder="Пусто = авто-DNS">
+                  <span class="hint">Обычно оставляют пустым.</span>
                 </div>
               </div>
             </div>
@@ -601,8 +591,8 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3>Разрезка SNI (TLS Fragmentation)</h3>
-                  <p class="sub">Режет первый пакет TLS прямо сквозь имя домена — обходит ТСПУ</p>
+                  <h3>5. Разрезка SNI (TLS Fragmentation)</h3>
+                  <p class="sub">Режет первый TLS-пакет — помогает обходить блокировку по SNI</p>
                 </div>
                 <label class="switch"><input id="cd-frag-en" type="checkbox" checked><span class="slider"></span></label>
               </div>
@@ -627,7 +617,7 @@
               <div class="panel-head" style="border:none;padding:0;margin-bottom:10px">
                 <div>
                   <h3>Фоновый трафик сайта (EcoCache)</h3>
-                  <p class="sub">Подгружает превью/сегменты приманки, чтобы трафик выглядел как реальный просмотр</p>
+                  <p class="sub">Подгружает превью/сегменты приманки, имитируя просмотр</p>
                 </div>
                 <label class="switch"><input id="cd-eco-en" type="checkbox" checked><span class="slider"></span></label>
               </div>
@@ -675,13 +665,14 @@
                   <label>Таймаут UDP-сессии (сек)</label>
                   <input id="tr-udp-timeout" class="input mono" type="number" min="15" max="600" value="90">
                 </div>
-                <div class="field">
-                  <label>Жизнь downlink-GET, макс (сек)</label>
-                  <input id="tr-pd-max" class="input mono" type="number" min="45" max="90" value="55">
-                </div>
               </div>
             </div>
           </details>
+
+          <div class="bar" style="margin-top:14px">
+            <div class="bar-left"><span class="sub">Изменения вступят в силу сразу без перезапуска сервера.</span></div>
+            <div class="bar-right"><button class="btn btn-primary" data-act="save-transport">Сохранить (Hot-Reload)</button></div>
+          </div>
         </section>
 
         <!-- ==================== TAB 6: ROUTING & ACL ==================== -->
@@ -805,6 +796,11 @@
               </table>
             </div>
           </div>
+
+          <div class="bar" style="margin-top:14px">
+            <div class="bar-left"><span class="sub">Домен, ACL, AdBlock, анти-слив и Outbound-правила применяются мгновенно.</span></div>
+            <div class="bar-right"><button class="btn btn-primary" data-act="save-settings">Сохранить (Hot-Reload)</button></div>
+          </div>
         </section>
 
         <!-- ==================== TAB 7: LIVE LOGS ==================== -->
@@ -866,6 +862,17 @@
 
         <!-- ==================== TAB 8: TLS, PANEL & BACKUP ==================== -->
         <section id="tab-system" class="tab-panel">
+          <div class="bar">
+            <div class="bar-left">
+              <span class="sub">Сертификаты TLS, кластер, вебхуки, токен <code>/metrics</code> и расписание зашифрованных бэкапов. Не забудьте нажать «Сохранить».</span>
+            </div>
+            <div class="bar-right">
+              <button class="btn btn-secondary btn-sm" data-act="reload-core" title="Перечитать server.json и TLS-сертификаты с диска без разрыва активных сессий">Reload TLS/Config</button>
+              <button class="btn btn-primary" data-act="save-settings">Сохранить настройки (Hot-Reload)</button>
+            </div>
+          </div>
+          <div id="reload-hint" class="sub" style="margin:-6px 0 12px 2px"></div>
+
           <div class="grid-2">
             <div class="panel">
               <div class="panel-head">
@@ -996,32 +1003,45 @@
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h3>Зашифрованные бэкапы по расписанию (V5)</h3>
-                <p class="sub">AES-256-GCM (ключ scrypt от passphrase) конфига в <code>configs/backups/</code>, ротация 14 последних; опционально отправка в Telegram / S3 PUT</p>
+                <h3>Зашифрованные бэкапы и Prometheus /metrics (V5)</h3>
+                <p class="sub">AES-256-GCM (ключ scrypt) конфига в <code>configs/backups/</code>, ротация 14 последних; и Bearer-токен для защиты эндпоинта <code>/metrics</code> (Grafana/Prometheus)</p>
               </div>
               <button class="btn btn-primary btn-sm" data-act="backup-now">Сделать бэкап сейчас</button>
             </div>
-            <div class="grid-2">
+            <div class="grid-3">
               <div class="field">
                 <label>Интервал авто-бэкапа (часов, 0 = выкл)</label>
                 <input id="set-backup-interval" class="input mono" type="number" min="0" value="0">
               </div>
               <div class="field">
-                <label>Passphrase бэкапа (пусто = не менять; хранится только на сервере)</label>
+                <label>Passphrase бэкапа (пусто = не менять)</label>
                 <input id="set-backup-pass" class="input" type="password" placeholder="••••••••">
+              </div>
+              <div class="field">
+                <label>Токен Prometheus /metrics (Bearer)</label>
+                <div class="input-row">
+                  <input id="set-metrics-token" class="input mono" type="text" placeholder="Пусто = только по cookie панели">
+                  <button type="button" class="btn btn-secondary btn-sm" data-act="gen-metrics-token">Сгенер.</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-act="copy-input" data-val="set-metrics-token">Копир.</button>
+                </div>
               </div>
             </div>
           </div>
 
+          <div class="bar" style="margin-top:14px">
+            <div class="bar-left"><span class="sub">Сохраняет пути TLS, настройки кластера, вебхуки, токен /metrics и расписание бэкапов.</span></div>
+            <div class="bar-right"><button class="btn btn-primary" data-act="save-settings">Сохранить настройки (Hot-Reload)</button></div>
+          </div>
+
           <div class="panel">
-            <div class="panel-head"><h3>Проверка безопасности и отпечатков VSM v2.1</h3><span class="tag ok">ПРОВЕРЕНО</span></div>
+            <div class="panel-head"><h3>Проверка безопасности и отпечатков VSM v5.0</h3><span class="tag ok">ПРОВЕРЕНО</span></div>
             <div class="audit-grid">
-              <div class="audit-item"><b>JA3 / JA4 = Real Chrome</b><span>uTLS с GREASE и нативным ALPN (не палится как Go TLS)</span></div>
-              <div class="audit-item"><b>0 VPN-сигнатур в заголовках</b><span>Нет X-VPN, Go-http-client, magic-байт; добавлены Sec-CH-UA</span></div>
-              <div class="audit-item"><b>X25519 + ChaCha20-Poly1305</b><span>Эфемерные ключи, разная длина и высокая энтропия каждого пакета</span></div>
-              <div class="audit-item"><b>Защита от Active-Probing</b><span>Anti-Probe jitter, Same-Origin WS, Rate Limiter, 4KB pre-auth limit</span></div>
-              <div class="audit-item"><b>Anti-Replay + Constant-Time</b><span>NonceCache с потолком 65K и полный проход по пользователям</span></div>
-              <div class="audit-item"><b>SSRF & Outbound ACL</b><span>Блок локалки/CGNAT/Metadata + домены, CIDR и порты</span></div>
+              <div class="audit-item"><b>Multi-Browser + Akamai H2</b><span>Chrome 133 / Firefox 135 / Safari 18: uTLS GREASE + H2 SETTINGS + 0-RTT</span></div>
+              <div class="audit-item"><b>Post-Quantum + Re-Keying</b><span>X25519 + ML-KEM-768 + ChaCha20-Poly1305 с ротацией ключей внутри сессии</span></div>
+              <div class="audit-item"><b>0 статичных VPN-сигнатур</b><span>Нет magic-байт и X-VPN заголовков; случайный padding и ECH/Fronting</span></div>
+              <div class="audit-item"><b>Active-Probing & Anti-Replay</b><span>Байт-в-байт decoy, Anti-Probe jitter, NonceCache 65K, 4KB pre-auth limit</span></div>
+              <div class="audit-item"><b>SSRF, AdBlock & Анти-слив</b><span>Блок локалки/CGNAT, Edge AdBlock O(1), лимит /24 подсетей и HWID устройств</span></div>
+              <div class="audit-item"><b>2FA TOTP, Audit & WAL</b><span>Вход по RFC 6238, журнал действий, O(1) хранилище на 200k+ клиентов</span></div>
             </div>
           </div>
         </section>
