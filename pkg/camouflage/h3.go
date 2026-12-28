@@ -57,6 +57,19 @@ type h3Manager struct {
 	transport h3RoundTripper
 }
 
+func (m *h3Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	tr := m.transport
+	m.transport = nil
+	m.mu.Unlock()
+	if c, ok := tr.(interface{ Close() error }); ok {
+		_ = c.Close()
+	}
+}
+
 // newH3Manager создаёт H3-менеджер. Возвращает nil, если режим невозможен
 // (не-https декой) — вызыватель остаётся на H2 без изменений.
 func newH3Manager(cfg Config) *h3Manager {

@@ -440,6 +440,9 @@ func (c *Client) Close() error {
 	for _, s := range slots {
 		_ = s.sess.Close()
 	}
+	if c.browser != nil {
+		c.browser.Close()
+	}
 	return nil
 }
 

@@ -357,6 +357,26 @@ func (e *BrowserEngine) SetRawDialer(fn func(ctx context.Context, network, addr 
 	e.rawDialFn = fn
 }
 
+// Close освобождает все idle HTTP/2, HTTP/1.1, DoH и HTTP/3 соединения движка,
+// чтобы при переподключениях клиента не текли горутины и файловые дескрипторы.
+func (e *BrowserEngine) Close() {
+	if e == nil {
+		return
+	}
+	if e.httpClient != nil {
+		e.httpClient.CloseIdleConnections()
+	}
+	if e.xhttpClient != nil {
+		e.xhttpClient.CloseIdleConnections()
+	}
+	if e.dohClient != nil {
+		e.dohClient.CloseIdleConnections()
+	}
+	if e.h3 != nil {
+		e.h3.Close()
+	}
+}
+
 // SupportsH2 сообщает, поддерживает ли текущий CDN HTTP/2 (ALPN h2).
 func (e *BrowserEngine) SupportsH2() bool {
 	b := e.base()
@@ -510,11 +530,29 @@ func (a *fhttp2Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
+func (a *fhttp2Adapter) CloseIdleConnections() {
+	if a != nil && a.tr != nil {
+		a.tr.CloseIdleConnections()
+	}
+}
+
 type utlsRoundTripper struct {
 	h2                http.RoundTripper
 	h1                *http.Transport
 	h2Unsupported     func() bool
 	markH2Unsupported func()
+}
+
+func (rt *utlsRoundTripper) CloseIdleConnections() {
+	if rt == nil {
+		return
+	}
+	if ci, ok := rt.h2.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+	if rt.h1 != nil {
+		rt.h1.CloseIdleConnections()
+	}
 }
 
 func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
