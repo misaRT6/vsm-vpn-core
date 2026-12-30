@@ -210,11 +210,13 @@ type ReorderBuffer struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 
+	outMu   sync.Mutex // сериализует доставку в out без удержания mu
 	mu      sync.Mutex
 	next    uint64
 	pending map[uint64][]byte
-	lastAt  time.Time // момент последнего продвижения next (для stall-таймаута)
+	gapSince time.Time // момент появления текущей дырки в pending (zero = дырок нет)
 	skipped uint64
+	stalled bool
 }
 
 // NewReorderBuffer создаёт буфер, начинающий доставку со стартового seq.
@@ -232,7 +234,6 @@ func NewReorderBuffer(startSeq uint64, window int, stall time.Duration, outDepth
 		closed:  make(chan struct{}),
 		next:    startSeq,
 		pending: make(map[uint64][]byte, window),
-		lastAt:  time.Now(),
 	}
 	go r.runStallWatchdog()
 	return r
@@ -241,9 +242,26 @@ func NewReorderBuffer(startSeq uint64, window int, stall time.Duration, outDepth
 // Out возвращает канал упорядоченных данных.
 func (r *ReorderBuffer) Out() <-chan []byte { return r.out }
 
-// Push принимает пакет; false = дубликат/вне окна (пакет отброшен).
+// Push принимает пакет; false = буфер закрыт, дубликат или вне окна.
+// Порядок доставки в out защищён outMu, но блокирующая отправка выполняется
+// БЕЗ удержания mu, поэтому runStallWatchdog никогда не блокируется.
 func (r *ReorderBuffer) Push(seq uint64, data []byte) bool {
+	select {
+	case <-r.closed:
+		return false
+	default:
+	}
+
+	r.outMu.Lock()
+	defer r.outMu.Unlock()
+
 	r.mu.Lock()
+	select {
+	case <-r.closed:
+		r.mu.Unlock()
+		return false
+	default:
+	}
 	if seq < r.next || seq >= r.next+uint64(r.window) {
 		r.mu.Unlock()
 		return false
@@ -252,9 +270,20 @@ func (r *ReorderBuffer) Push(seq uint64, data []byte) bool {
 		r.mu.Unlock()
 		return false
 	}
+	if len(r.pending) == 0 && seq > r.next {
+		r.gapSince = time.Now()
+	}
 	r.pending[seq] = data
-	r.flushLocked()
+	ready := r.drainReadyLocked()
 	r.mu.Unlock()
+
+	for _, chunk := range ready {
+		select {
+		case r.out <- chunk:
+		case <-r.closed:
+			return true
+		}
+	}
 	return true
 }
 
@@ -272,6 +301,13 @@ func (r *ReorderBuffer) Skipped() uint64 {
 	return r.skipped
 }
 
+// Stalled сообщает, был ли буфер закрыт из-за невосстановимого пропуска seq.
+func (r *ReorderBuffer) Stalled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stalled
+}
+
 // Next возвращает следующий ожидаемый seq (граница непрерывно доставленных данных).
 func (r *ReorderBuffer) Next() uint64 {
 	r.mu.Lock()
@@ -279,31 +315,39 @@ func (r *ReorderBuffer) Next() uint64 {
 	return r.next
 }
 
-func (r *ReorderBuffer) flushLocked() {
+func (r *ReorderBuffer) drainReadyLocked() [][]byte {
+	var ready [][]byte
+	advanced := false
 	for {
 		data, ok := r.pending[r.next]
 		if !ok {
-			return
+			break
 		}
 		delete(r.pending, r.next)
 		r.next++
-		r.lastAt = time.Now()
+		advanced = true
 		if len(data) > 0 {
-			select {
-			case r.out <- data:
-			default:
-				// Потребитель отстал: отдаём синхронно, backpressure на сетевую горутину.
-				r.out <- data
-			}
+			ready = append(ready, data)
 		}
 	}
+	if len(r.pending) == 0 {
+		r.gapSince = time.Time{}
+	} else if advanced || r.gapSince.IsZero() {
+		r.gapSince = time.Now()
+	}
+	return ready
 }
 
-// runStallWatchdog продвигает next, если ожидаемый пакет не пришёл за stall-таймаут
-// (иначе одна потерянная POST навсегда блокирует очередь). Потеря данных возможна
-// только при атаке/грубом сбое сети — легитимные POST ретраятся до успеха.
+// runStallWatchdog обнаруживает невосстановимый пропуск seq дольше stall-таймаута.
+// В надёжном байтовом потоке (Yamux) пропускать дырки нельзя — это ломает
+// фрейминг и портит все мультиплексированные потоки. При stall буфер помечается
+// как stalled и закрывается, чтобы сессия чисто переподключилась.
 func (r *ReorderBuffer) runStallWatchdog() {
-	ticker := time.NewTicker(r.stall / 2)
+	interval := r.stall / 2
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -312,18 +356,21 @@ func (r *ReorderBuffer) runStallWatchdog() {
 		case <-ticker.C:
 		}
 		r.mu.Lock()
-		if len(r.pending) > 0 && time.Since(r.lastAt) > r.stall {
-			delete(r.pending, r.next)
-			r.next++
+		if len(r.pending) > 0 && !r.gapSince.IsZero() && time.Since(r.gapSince) > r.stall {
+			r.stalled = true
 			r.skipped++
-			r.lastAt = time.Now()
-			r.flushLocked()
+			r.mu.Unlock()
+			r.Close()
+			return
 		}
 		r.mu.Unlock()
 	}
 }
 
-// Close останавливает watchdog и закрывает канал доставки.
+// Done возвращает канал, закрываемый при остановке/stall буфера.
+func (r *ReorderBuffer) Done() <-chan struct{} { return r.closed }
+
+// Close останавливает watchdog и сигнализирует читателям о завершении.
 func (r *ReorderBuffer) Close() {
 	r.closeOnce.Do(func() { close(r.closed) })
 }

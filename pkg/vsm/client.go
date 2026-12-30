@@ -132,6 +132,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.BrowserProfile != "" && cfg.Camouflage.BrowserProfile == "" {
 		cfg.Camouflage.BrowserProfile = cfg.BrowserProfile
 	}
+	if cfg.BackgroundChaff {
+		cfg.Camouflage.BackgroundChaff = true
+	}
 	br, err := camouflage.NewBrowserEngine(cfg.Camouflage)
 	if err != nil {
 		return nil, err
@@ -536,6 +539,7 @@ func (c *Client) maintainPool(ctx context.Context) {
 	rotAge := time.Duration(c.cfg.RotationMinutes) * time.Minute
 	nextVisitRefresh := time.Now().Add(15 * time.Minute)
 	probeTicks := 0
+	probeFailStreak := 0
 
 	for {
 		select {
@@ -547,8 +551,9 @@ func (c *Client) maintainPool(ctx context.Context) {
 		if time.Now().After(nextVisitRefresh) {
 			nextVisitRefresh = time.Now().Add(time.Duration(12+int(time.Now().Unix()%10)) * time.Minute)
 			rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			// Фоновый заход тоже умеет уходить на резервный CDN (EmulateVisit на новом обязателен).
-			if v, err := c.ensureVisitWithFailover(rCtx, "visit refresh failed"); err == nil {
+			// Фоновое обновление визита НЕ переключает глобальный CDN под живыми
+			// слотами (иначе активные сессии рвались бы каждые 15–20 мин).
+			if v, err := c.browser.EmulateVisit(rCtx); err == nil {
 				c.mu.Lock()
 				c.curVisit = v
 				c.mu.Unlock()
@@ -577,32 +582,47 @@ func (c *Client) maintainPool(ctx context.Context) {
 			healthy = append(healthy, s)
 		}
 
-		// Idle-проба здоровья активного CDN: живой TCP-конн слота не гарантирует,
-		// что CDN ещё жив (закрытый листенер, блокировка ТСПУ, отказ 5xx).
-		// Раз в ~20 c — лёгкий decoy GET / как фоновое обновление страницы; при
-		// неудаче сразу перестраиваем пул на резервном CDN (с EmulateVisit).
+		// Idle-проба здоровья активного CDN: раз в ~20 c — лёгкий decoy GET /.
+		// Требуем 2 провала подряд (гистерезис), чтобы единичный сетевой всплеск
+		// не сносил все здоровые слоты пула.
 		if len(healthy) > 0 && !c.closed.Load() && probeTicks%4 == 0 {
 			pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
 			perr := c.browser.ProbeHealth(pCtx)
 			pCancel()
-			if perr != nil {
-				log.Printf("[vsm-client] проба CDN не прошла (%v) — перестраиваем пул на резервном", perr)
-				nCtx, nCancel := context.WithTimeout(ctx, 25*time.Second)
-				slot, visit, ferr := c.redialWithFailover(nCtx, perr)
-				if ferr == nil {
-					// Все старые слоты принадлежат умершему CDN — гасим их
-					// (текущие потоки получат EOF и будут перенесены наверх).
-					for _, s := range healthy {
-						_ = s.sess.Close()
+			if perr == nil {
+				probeFailStreak = 0
+			} else {
+				probeFailStreak++
+				if probeFailStreak >= 2 {
+					log.Printf("[vsm-client] проба CDN не прошла %d раз подряд (%v) — перестраиваем пул на резервном", probeFailStreak, perr)
+					nCtx, nCancel := context.WithTimeout(ctx, 25*time.Second)
+					slot, visit, ferr := c.redialWithFailover(nCtx, perr)
+					if ferr == nil {
+						// Старые слоты выводим из пула (новые потоки на них не пойдут),
+						// но если на слоте есть живые потоки — даём им до 15 сек на завершение.
+						for _, s := range healthy {
+							if s.sess.NumStreams() == 0 {
+								_ = s.sess.Close()
+							} else {
+								go func(old *poolSlot) {
+									deadline := time.Now().Add(15 * time.Second)
+									for time.Now().Before(deadline) && !old.sess.IsClosed() && old.sess.NumStreams() > 0 {
+										time.Sleep(500 * time.Millisecond)
+									}
+									_ = old.sess.Close()
+								}(s)
+							}
+						}
+						healthy = []*poolSlot{slot}
+						needSave = true
+						probeFailStreak = 0
+						c.dialFailStreak.Store(0)
+						c.mu.Lock()
+						c.curVisit = visit
+						c.mu.Unlock()
 					}
-					healthy = []*poolSlot{slot}
-					needSave = true
-					c.dialFailStreak.Store(0)
-					c.mu.Lock()
-					c.curVisit = visit
-					c.mu.Unlock()
+					nCancel()
 				}
-				nCancel()
 			}
 		}
 

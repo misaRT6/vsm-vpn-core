@@ -139,6 +139,7 @@ type Config struct {
 }
 
 type SessionContext struct {
+	BaseURL       string // зафиксированный CDN baseURL на время жизни сессии
 	Channel       string
 	VisitedPage   string
 	ServerTimeMs  int64
@@ -344,8 +345,7 @@ type BrowserEngine struct {
 	endpoints []*cdnEndpoint
 	active    int
 
-	cachedIP    string
-	cachedIPAt  time.Time
+	cachedIPs   map[string]cachedIPEntry
 	ipMu        sync.RWMutex
 	httpClient  *http.Client
 	xhttpClient *http.Client
@@ -404,6 +404,24 @@ func (e *BrowserEngine) activeEndpoint() *cdnEndpoint {
 	return e.endpoints[e.active]
 }
 
+// h2BlockedFor сообщает, помечен ли конкретный CDN baseStr как не-HTTP/2
+// (изоляция состояния между старой и новой сессией при смене CDN).
+func (e *BrowserEngine) h2BlockedFor(baseStr string) bool {
+	if baseStr != "" {
+		clean := strings.TrimRight(baseStr, "/")
+		e.epMu.RLock()
+		for _, ep := range e.endpoints {
+			if ep.base != nil && strings.TrimRight(ep.base.String(), "/") == clean {
+				blocked := ep.h2Unsupported.Load()
+				e.epMu.RUnlock()
+				return blocked
+			}
+		}
+		e.epMu.RUnlock()
+	}
+	return e.h2Blocked()
+}
+
 // h2Blocked сообщает, помечен ли активный CDN как не-HTTP/2.
 func (e *BrowserEngine) h2Blocked() bool {
 	ep := e.activeEndpoint()
@@ -456,15 +474,21 @@ func (e *BrowserEngine) SwitchToNextCDN(reason string) bool {
 	return true
 }
 
+type cachedIPEntry struct {
+	ip string
+	at time.Time
+}
+
 // activate переключает активный эндпоинт и сбрасывает кэши, привязанные к старому CDN.
 // Вызывается только под epMu (из SwitchToNextCDN).
 func (e *BrowserEngine) activate(idx int) {
 	e.active = idx
-	// cachedIP принадлежал старому CDN — на новом недействителен.
-	e.ipMu.Lock()
-	e.cachedIP = ""
-	e.cachedIPAt = time.Time{}
-	e.ipMu.Unlock()
+	if idx >= 0 && idx < len(e.endpoints) && e.endpoints[idx].base != nil {
+		host := strings.ToLower(e.endpoints[idx].base.Hostname())
+		e.ipMu.Lock()
+		delete(e.cachedIPs, host)
+		e.ipMu.Unlock()
+	}
 }
 
 // reportCDNHealth — учёт результата запроса к декою на активном CDN.
@@ -479,8 +503,14 @@ func (e *BrowserEngine) reportCDNHealth(err error, code int, rtt time.Duration) 
 // (эквивалент фонового обновления страницы браузером). Результат учитывается
 // в здоровье эндпоинта тем же механизмом, что и обычные запросы.
 func (e *BrowserEngine) ProbeHealth(ctx context.Context) error {
-	_, _, err := e.doBrowserGET(ctx, "/", "")
-	return err
+	_, code, err := e.doBrowserGET(ctx, "/", "")
+	if err != nil {
+		return err
+	}
+	if code == 0 || code >= 500 {
+		return fmt.Errorf("cdn probe failed with HTTP status %d", code)
+	}
+	return nil
 }
 
 var errFallbackH1 = errors.New("server negotiated http/1.1")
@@ -725,32 +755,49 @@ func (e *BrowserEngine) targetPort() string {
 	return "80"
 }
 
+func (e *BrowserEngine) primaryHost() string {
+	e.epMu.RLock()
+	defer e.epMu.RUnlock()
+	if len(e.endpoints) == 0 || e.endpoints[0].base == nil {
+		return ""
+	}
+	return e.endpoints[0].base.Hostname()
+}
+
 func (e *BrowserEngine) resolveHostIP(ctx context.Context, host string) string {
+	// EdgeIP закреплён только за основным endpoint (endpoints[0]): при failover
+	// на резервный CDN нельзя отправлять трафик на IP предыдущего CDN.
 	if e.cfg.EdgeIP != "" {
-		return e.cfg.EdgeIP
+		primary := e.primaryHost()
+		if primary == "" || strings.EqualFold(host, primary) {
+			return e.cfg.EdgeIP
+		}
 	}
 	if net.ParseIP(host) != nil {
 		return host
 	}
+	key := strings.ToLower(host)
 	e.ipMu.RLock()
-	cached := e.cachedIP
-	fresh := cached != "" && time.Since(e.cachedIPAt) < 10*time.Minute
+	entry, ok := e.cachedIPs[key]
+	fresh := ok && entry.ip != "" && time.Since(entry.at) < 10*time.Minute
 	e.ipMu.RUnlock()
 	if fresh {
-		return cached
+		return entry.ip
 	}
 
 	if e.cfg.DoHServer != "" {
 		if ip := e.queryDoH(ctx, host); ip != "" {
 			e.ipMu.Lock()
-			e.cachedIP = ip
-			e.cachedIPAt = time.Now()
+			if e.cachedIPs == nil {
+				e.cachedIPs = make(map[string]cachedIPEntry)
+			}
+			e.cachedIPs[key] = cachedIPEntry{ip: ip, at: time.Now()}
 			e.ipMu.Unlock()
 			return ip
 		}
 	}
-	if cached != "" {
-		return cached
+	if ok && entry.ip != "" {
+		return entry.ip
 	}
 	return host
 }
@@ -1117,9 +1164,19 @@ func slugFromPath(p string) string {
 func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, error) {
 	// Внешний JSON-пресет (VSM v4): валидация выполнена при загрузке —
 	// битый пресет сюда не доходит (LoadPresetForClient вернул nil).
+	// Фиксируем активный CDN ДО начала обхода, чтобы параллельный SwitchToNextCDN
+	// не подменил BaseURL у полученного SessionContext.
+	startBase := e.ActiveCDN()
+	var (
+		sess *SessionContext
+		err  error
+	)
 	if p := e.activePreset(); p != nil {
-		sess, err := e.emulatePresetWalk(ctx, p)
+		sess, err = e.emulatePresetWalk(ctx, p)
 		if err == nil {
+			if sess != nil && sess.BaseURL == "" {
+				sess.BaseURL = startBase
+			}
 			return sess, nil
 		}
 		// Сайт-приманка недоступна на текущем шаге пресета — это не «битый
@@ -1129,12 +1186,16 @@ func (e *BrowserEngine) EmulateVisit(ctx context.Context) (*SessionContext, erro
 	mode := strings.ToLower(strings.TrimSpace(e.cfg.Profile.Mode))
 	switch mode {
 	case "custom":
-		return e.emulateCustomSite(ctx)
+		sess, err = e.emulateCustomSite(ctx)
 	case "auto":
-		return e.emulateAutoSite(ctx)
+		sess, err = e.emulateAutoSite(ctx)
 	default:
-		return e.emulateStreamingSite(ctx)
+		sess, err = e.emulateStreamingSite(ctx)
 	}
+	if err == nil && sess != nil && sess.BaseURL == "" {
+		sess.BaseURL = startBase
+	}
+	return sess, err
 }
 
 func (e *BrowserEngine) emulateCustomSite(ctx context.Context) (*SessionContext, error) {
@@ -1542,11 +1603,24 @@ func (e *BrowserEngine) DialXHTTP(ctx context.Context, sess *SessionContext, bod
 	return resp, nil
 }
 
+// baseFor возвращает URL, зафиксированный за сессией (если задан), иначе текущий e.base().
+// Это не даёт фоновому failover/visit-refresh переключить URL под уже работающей сессией.
+func (e *BrowserEngine) baseFor(sess *SessionContext) string {
+	if sess != nil && sess.BaseURL != "" {
+		return strings.TrimRight(sess.BaseURL, "/")
+	}
+	if b := e.base(); b != nil {
+		return b.String()
+	}
+	return ""
+}
+
 // PacketPOST отправляет один uplink-пакет POST /{channel}/{sid}/{seq}.ts?a={ack}
 // с телом wire (уже зашифрованным). Серию независимых POST буферизирующие CDN
 // обрабатывают как обычную загрузку видео-сегментов.
 func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, sidHex string, seq uint64, ack uint64, wire []byte) error {
-	if e.base().Scheme != "https" || e.h2Blocked() {
+	baseStr := e.baseFor(sess)
+	if !strings.HasPrefix(baseStr, "https://") || e.h2BlockedFor(baseStr) {
 		return errFallbackH1
 	}
 	if sess == nil {
@@ -1557,7 +1631,7 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 		slug = "general"
 	}
 	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s/%d.ts?a=%d",
-		e.base().String(), url.PathEscape(slug), sidHex, seq, ack)
+		baseStr, url.PathEscape(slug), sidHex, seq, ack)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(wire))
 	if err != nil {
@@ -1607,7 +1681,8 @@ func (e *BrowserEngine) PacketPOST(ctx context.Context, sess *SessionContext, si
 // (Content-Type видео-сегмента). Ответ читается стримингово: сервер сам закрывает
 // GET через 75–90 c, а клиент всегда может переоткрыть его с offset (Zero-Drop).
 func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sidHex string, offset uint64, token string) (*http.Response, error) {
-	if e.base().Scheme != "https" || e.h2Blocked() {
+	baseStr := e.baseFor(sess)
+	if !strings.HasPrefix(baseStr, "https://") || e.h2BlockedFor(baseStr) {
 		return nil, errFallbackH1
 	}
 	if sess == nil {
@@ -1618,7 +1693,7 @@ func (e *BrowserEngine) PacketGET(ctx context.Context, sess *SessionContext, sid
 		slug = "general"
 	}
 	targetURL := fmt.Sprintf("%s/live/hls/stream/%s/%s.ts?o=%d&k=%s&r=%d",
-		e.base().String(), url.PathEscape(slug), sidHex, offset, url.QueryEscape(token), randRange(100000, 999999))
+		baseStr, url.PathEscape(slug), sidHex, offset, url.QueryEscape(token), randRange(100000, 999999))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -1666,7 +1741,7 @@ func (e *BrowserEngine) refererFor(sess *SessionContext) string {
 	if sess != nil && sess.Referer != "" {
 		return sess.Referer
 	}
-	return e.base().String() + "/"
+	return e.baseFor(sess) + "/"
 }
 
 // originFor — Origin, согласованный с Host-заголовком: при domain fronting

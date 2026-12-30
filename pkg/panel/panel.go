@@ -124,6 +124,9 @@ func New(edge *vsm.EdgeServer, configPath string) (*Panel, error) {
 		return nil, aerr
 	}
 	p.audit = audit
+	if configPath != "" {
+		_ = edge.SetDeviceStorePath(configPath + ".devices.json")
+	}
 	p.applyPanelRuntimeConfigLocked(cfg)
 	return p, nil
 }
@@ -370,7 +373,9 @@ func (p *Panel) saveConfigLocked(cfg vsm.ServerConfig) error {
 			p.saveTimer.Stop()
 		}
 		p.saveTimer = time.AfterFunc(1500*time.Millisecond, func() {
-			_ = p.writeConfigToDisk(p.edge.Config())
+			if err := p.writeConfigToDisk(p.edge.Config()); err != nil {
+				p.edge.AddLog("ERROR", "PANEL", "127.0.0.1", "system", fmt.Sprintf("Deferred config save failed: %v", err))
+			}
 		})
 		return nil
 	}
@@ -1657,7 +1662,11 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 				hwid = strings.TrimSpace(r.Header.Get("X-Device-ID"))
 			}
 			if !p.edge.BindDevice(u.Name, hwid) {
-				_ = p.audit.Record("sub", "device_limit", u.Name, reqIP(r), "hwid="+vsm.NormalizeHWID(hwid))
+				hwTag := vsm.NormalizeHWID(hwid)
+				if len(hwTag) > 12 {
+					hwTag = hwTag[:12] + "..."
+				}
+				_ = p.audit.Record("sub", "device_limit", u.Name, reqIP(r), "hwid="+hwTag)
 				http.Error(w, "device limit reached", http.StatusForbidden)
 				return
 			}
@@ -1667,12 +1676,16 @@ func (p *Panel) handleSubscription(w http.ResponseWriter, r *http.Request) {
 			if up == 0 && dn == 0 {
 				dn = u.TrafficUsedBytes
 			}
+			// Запрещаем кэширование персонализированных подписок (содержат PSK) на всех уровнях (браузер/CDN/прокси).
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+			w.Header().Set("Pragma", "no-cache")
+			w.Header().Set("CDN-Cache-Control", "no-store")
+			w.Header().Set("Surrogate-Control", "no-store")
 			// Если ссылку /sub/<token> открыл мобильный браузер (например после
 			// сканирования QR-кода камерой телефона) — отдаём страницу с
 			// авто-редиректом в приложение Sherme VPN (vsm://...) + кнопкой копирования.
 			if r.URL.Query().Get("raw") != "1" && strings.Contains(r.Header.Get("Accept"), "text/html") {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
 				escURI := htmlEscape(uri)
 				escName := htmlEscape(u.Name)
 				jsURI, _ := json.Marshal(uri)

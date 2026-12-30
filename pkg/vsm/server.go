@@ -1059,12 +1059,11 @@ func (s *EdgeServer) UpdateConfig(next ServerConfig) error {
 	} else {
 		s.ipTracker = nil
 	}
-	if next.MaxDevices > 0 {
-		if s.devices == nil || s.devices.max != next.MaxDevices {
-			s.devices = newDeviceRegistry(next.MaxDevices)
-		}
+	if s.devices == nil {
+		s.devices = newDeviceRegistry(next.MaxDevices)
 	} else {
-		s.devices = nil
+		// Меняем лимит без сброса уже привязанных устройств.
+		s.devices.SetMax(next.MaxDevices)
 	}
 	s.outbound = compileOutboundRouter(next.OutboundRules, func(format string, args ...any) {
 		s.AddLog("WARN", "ACL", "", "", fmt.Sprintf(format, args...))

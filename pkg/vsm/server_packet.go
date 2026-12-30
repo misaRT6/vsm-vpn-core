@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -134,8 +135,9 @@ func (s *EdgeServer) packetReg() *packetSessionRegistry {
 // Read: упорядоченные uplink-чанки из reorder-канала (клиент -> сервер).
 // Write: кадры в DownlinkRing (сервер -> клиенту, забираются downlink-GET-ами).
 type packetServerConn struct {
-	reorderOut <-chan []byte
-	ring       *proto.DownlinkRing
+	reorderOut  <-chan []byte
+	reorderDone <-chan struct{}
+	ring        *proto.DownlinkRing
 	keys       *proto.SessionKeys // S2C-шифрование downlink с учётом эпох ratchet-а
 	local      net.Addr
 	remote     net.Addr
@@ -147,6 +149,11 @@ type packetServerConn struct {
 	readMu     sync.Mutex
 	readRemain []byte // необработанный остаток текущего чанка
 
+	dlMu           sync.Mutex
+	readDeadline   time.Time
+	readDeadlineCh chan struct{}
+	writeDeadline  time.Time
+
 	closed   atomic.Bool
 	closeCh  chan struct{}
 	closeOne sync.Once
@@ -154,13 +161,15 @@ type packetServerConn struct {
 
 func newPacketServerConn(ps *packetSession, remote string, writeCtx context.Context) *packetServerConn {
 	return &packetServerConn{
-		reorderOut: ps.reorder.Out(),
-		ring:       ps.ring,
-		keys:       ps.keys,
-		local:      packetDummyAddr("packet-up-local"),
-		remote:     packetDummyAddr(remote),
-		writeCtx:   writeCtx,
-		closeCh:    make(chan struct{}),
+		reorderOut:     ps.reorder.Out(),
+		reorderDone:    ps.reorder.Done(),
+		ring:           ps.ring,
+		keys:           ps.keys,
+		local:          packetDummyAddr("packet-up-local"),
+		remote:         packetDummyAddr(remote),
+		writeCtx:       writeCtx,
+		readDeadlineCh: make(chan struct{}),
+		closeCh:        make(chan struct{}),
 	}
 }
 
@@ -170,11 +179,30 @@ type packetDummyAddr string
 func (a packetDummyAddr) Network() string { return "vsm-packet" }
 func (a packetDummyAddr) String() string  { return string(a) }
 
-func (c *packetServerConn) LocalAddr() net.Addr                { return c.local }
-func (c *packetServerConn) RemoteAddr() net.Addr               { return c.remote }
-func (c *packetServerConn) SetDeadline(t time.Time) error      { return nil }
-func (c *packetServerConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *packetServerConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *packetServerConn) LocalAddr() net.Addr  { return c.local }
+func (c *packetServerConn) RemoteAddr() net.Addr { return c.remote }
+
+func (c *packetServerConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	_ = c.SetWriteDeadline(t)
+	return nil
+}
+
+func (c *packetServerConn) SetReadDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.readDeadline = t
+	close(c.readDeadlineCh)
+	c.readDeadlineCh = make(chan struct{})
+	c.dlMu.Unlock()
+	return nil
+}
+
+func (c *packetServerConn) SetWriteDeadline(t time.Time) error {
+	c.dlMu.Lock()
+	c.writeDeadline = t
+	c.dlMu.Unlock()
+	return nil
+}
 
 func (c *packetServerConn) Close() error {
 	c.closeOne.Do(func() {
@@ -196,16 +224,50 @@ func (c *packetServerConn) Read(p []byte) (int, error) {
 		if c.closed.Load() {
 			return 0, io.EOF
 		}
+		c.dlMu.Lock()
+		dl := c.readDeadline
+		dlCh := c.readDeadlineCh
+		c.dlMu.Unlock()
+
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(rem)
+			timerC = timer.C
+		}
+
 		var (
 			chunk []byte
 			ok    bool
 		)
 		select {
 		case chunk, ok = <-c.reorderOut:
+			if timer != nil {
+				timer.Stop()
+			}
 			if !ok {
 				return 0, io.EOF
 			}
+		case <-dlCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			continue
+		case <-timerC:
+			return 0, os.ErrDeadlineExceeded
+		case <-c.reorderDone:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, io.ErrUnexpectedEOF
 		case <-c.closeCh:
+			if timer != nil {
+				timer.Stop()
+			}
 			return 0, io.EOF
 		}
 		c.readRemain = chunk
@@ -231,7 +293,25 @@ func (c *packetServerConn) Write(p []byte) (int, error) {
 		}
 		seq := c.writeSeq.Load()
 		frame := c.keys.SealDownlink(seq, proto.EncodePacketPlain(chunk))
-		if err := c.ring.PushWait(c.writeCtx, seq, frame); err != nil {
+		c.dlMu.Lock()
+		wdl := c.writeDeadline
+		c.dlMu.Unlock()
+		pushCtx := c.writeCtx
+		var pushCancel context.CancelFunc
+		if !wdl.IsZero() {
+			if !time.Now().Before(wdl) {
+				return total, os.ErrDeadlineExceeded
+			}
+			pushCtx, pushCancel = context.WithDeadline(c.writeCtx, wdl)
+		}
+		err := c.ring.PushWait(pushCtx, seq, frame)
+		if pushCancel != nil {
+			pushCancel()
+		}
+		if err != nil {
+			if !wdl.IsZero() && pushCtx.Err() == context.DeadlineExceeded {
+				return total, os.ErrDeadlineExceeded
+			}
 			return total, err
 		}
 		c.writeSeq.Store(seq + 1)
@@ -361,20 +441,19 @@ func (s *EdgeServer) handlePacketUpPOST(
 	// зная открытый sid из пути URL, бот вечно продлевал бы чужую сессию мимо reaper.)
 	ps.touch()
 
-	ps.reorder.Push(seq, data)
-	s.totalUpBytes.Add(int64(len(data)))
-
-	// Учёт uplink-трафика пользователя (раньше учитывался только суммарный
-	// счётчик — квоты трафика для packet-up не работали на uplink-пути)
-	// и мгновенная отсечка сессии при превышении квоты.
-	if v := ps.sess; v != nil {
-		v.uc.bytesUp.Add(int64(len(data)))
-		v.uc.lastSeen.Store(time.Now().Unix())
-		v.bytesUp.Add(int64(len(data)))
-		if uk, ok := s.userReg.Get(ps.user); ok &&
-			(uk.TrafficLimitBytes > 0 && (v.uc.bytesUp.Load()+v.uc.bytesDown.Load()) >= uk.TrafficLimitBytes ||
-				!uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt)) {
-			ps.close()
+	// Учитываем пользовательский uplink-трафик ТОЛЬКО для уникальных (принятых)
+	// пакетов — повторные ретраи POST не должны повторно списывать квоту.
+	if accepted := ps.reorder.Push(seq, data); accepted {
+		s.totalUpBytes.Add(int64(len(data)))
+		if v := ps.sess; v != nil {
+			v.uc.bytesUp.Add(int64(len(data)))
+			v.uc.lastSeen.Store(time.Now().Unix())
+			v.bytesUp.Add(int64(len(data)))
+			if uk, ok := s.userReg.Get(ps.user); ok &&
+				(uk.TrafficLimitBytes > 0 && (v.uc.bytesUp.Load()+v.uc.bytesDown.Load()) >= uk.TrafficLimitBytes ||
+					!uk.Enabled || (uk.ExpiresAt > 0 && time.Now().Unix() > uk.ExpiresAt)) {
+				ps.close()
+			}
 		}
 	}
 
@@ -437,6 +516,8 @@ func (s *EdgeServer) handlePacketUpHandshake(
 	sessID := fmt.Sprintf("vsm-pkt-%s", ps.sidHex[:12])
 	v, deny := s.admitSession(sessID, keys.UserName, clientIP, "packet-up session", func() { _ = vconn.Close() })
 	if v == nil {
+		reorder.Close()
+		_ = vconn.Close()
 		s.denyLog("packet-up", clientIP, keys.UserName, deny)
 		antiProbeJitterDelay()
 		decoy()
@@ -487,6 +568,8 @@ func (s *EdgeServer) runPacketYamuxAcceptor(
 ) {
 	// Полная очистка при завершении (идемпотентна — её также дергает reaper/kick).
 	defer func() {
+		ps.reorder.Close()
+		_ = ps.vconn.Close()
 		s.packetReg().remove(ps.sid)
 		v.release()
 	}()

@@ -19,8 +19,11 @@ package proto
 
 import (
 	"encoding/binary"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,15 +133,19 @@ type shapedConn struct {
 	// целевой размер TLS-записи без IP-фрагментации (mtu − overhead).
 	flushBytes int
 
-	mu          sync.Mutex
-	pending     []byte
-	pendingAt   time.Time // нулевое значение = пустой буфер
-	lastFlush   time.Time
-	pendingErr  error // ошибка отложенной записи всплывает на следующем Write/Close
-	flushWake   chan struct{}
-	closeOnce   sync.Once
-	closeDone   chan struct{}
-	flusherOnce sync.Once
+	writeMu       sync.Mutex // сериализует фактические s.Conn.Write (исключает перестановку байт)
+	mu            sync.Mutex
+	pending       []byte
+	pendingAt     time.Time // нулевое значение = пустой буфер
+	lastFlush     time.Time
+	pendingErr    error // ошибка отложенной записи всплывает на следующем Write/Close
+	flushWake     chan struct{}
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
+	writeDeadline time.Time
+	closeDone     chan struct{}
+	flusherOnce   sync.Once
 
 	downMu           sync.Mutex
 	interactiveUntil time.Time
@@ -182,9 +189,11 @@ func (s *shapedConn) runFlusher() {
 					return
 				case <-time.After(delay):
 				}
+				s.writeMu.Lock()
 				s.mu.Lock()
 				if len(s.pending) == 0 || time.Since(s.pendingAt) < s.coalesceWindow() {
 					s.mu.Unlock()
+					s.writeMu.Unlock()
 					continue
 				}
 				buf := s.pending
@@ -197,20 +206,55 @@ func (s *shapedConn) runFlusher() {
 					s.pendingErr = err
 					s.mu.Unlock()
 				}
+				s.writeMu.Unlock()
 			}
 		}()
 	})
 }
 
+func (s *shapedConn) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.Conn.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	s.writeDeadline = t
+	return nil
+}
+
+func (s *shapedConn) SetDeadline(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.Conn.SetDeadline(t); err != nil {
+		return err
+	}
+	s.writeDeadline = t
+	return nil
+}
+
 // Write шейпирует аплинк: одинокий кадр после простоя — мгновенно; серия мелких
-// кадров — слияние в окне до shaperCoalesceFlushBytes. Порядок байт сохранён.
+// кадров — слияние в окне до shaperCoalesceFlushBytes. Порядок байт строго сохранён
+// благодаря сериализации writeMu (порядок блокировок всегда: writeMu -> mu).
 func (s *shapedConn) Write(p []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return 0, net.ErrClosed
+	}
+
 	s.mu.Lock()
 	if s.pendingErr != nil {
 		err := s.pendingErr
 		s.pendingErr = nil
 		s.mu.Unlock()
 		return 0, err
+	}
+	if !s.writeDeadline.IsZero() && !time.Now().Before(s.writeDeadline) {
+		s.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
 	}
 	if len(s.pending) > 0 {
 		// Есть неотправленный хвост — только дополнение в конец (порядок!).
@@ -227,8 +271,16 @@ func (s *shapedConn) Write(p []byte) (int, error) {
 		if !flush {
 			return len(p), nil
 		}
-		_, err := s.Conn.Write(buf)
-		return len(p), err
+		prefix := len(buf) - len(p)
+		n, err := s.Conn.Write(buf)
+		if n < prefix {
+			// Only the prefix was already accepted by an earlier Write.
+			s.mu.Lock()
+			s.pending = append([]byte(nil), buf[n:prefix]...)
+			s.pendingAt = time.Now()
+			s.mu.Unlock()
+		}
+		return max(0, n-prefix), err
 	}
 	if s.profile != ShaperOff && len(p) < s.flushBytes {
 		now := time.Now()
@@ -236,8 +288,7 @@ func (s *shapedConn) Write(p []byte) (int, error) {
 			// Одинокий интерактивный кадр после простоя — мгновенно (минимальный пинг).
 			s.lastFlush = now
 			s.mu.Unlock()
-			_, err := s.Conn.Write(p)
-			return len(p), err
+			return s.Conn.Write(p)
 		}
 		// Пачка мелких кадров: копим в окне слияния.
 		s.pending = append(s.pending, p...)
@@ -247,8 +298,7 @@ func (s *shapedConn) Write(p []byte) (int, error) {
 	}
 	s.lastFlush = time.Now()
 	s.mu.Unlock()
-	_, err := s.Conn.Write(p)
-	return len(p), err
+	return s.Conn.Write(p)
 }
 
 // Read шейпирует даунлинк: bulk-поток — бёрстами 128–512 КБ со случайной
@@ -282,32 +332,76 @@ func (s *shapedConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// flushOnClose runs only after new writes have been disabled. The stream-one
+// client uses an io.PipeWriter, which has no write deadline. Closing its write
+// end interrupts the final write even when the HTTP reader has stopped.
+func (s *shapedConn) flushOnClose(buf []byte, until time.Time) error {
+	if stream, ok := s.Conn.(*AEADStreamConn); ok {
+		if pw, ok := stream.w.(*io.PipeWriter); ok {
+			done := make(chan struct{})
+			timer := time.AfterFunc(time.Until(until), func() {
+				_ = pw.CloseWithError(os.ErrDeadlineExceeded)
+				close(done)
+			})
+			_, err := stream.Write(buf)
+			if !timer.Stop() {
+				<-done
+				if errors.Is(err, io.ErrClosedPipe) {
+					return os.ErrDeadlineExceeded
+				}
+			}
+			return err
+		}
+	}
+	_ = s.Conn.SetWriteDeadline(until)
+	_, err := s.Conn.Write(buf)
+	return err
+}
+
 func (s *shapedConn) Close() error {
-	var err error
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		buf := s.pending
-		s.pending = nil
-		s.pendingAt = time.Time{}
-		perr := s.pendingErr
-		s.pendingErr = nil
-		s.mu.Unlock()
-		if len(buf) > 0 {
-			_, werr := s.Conn.Write(buf)
-			if werr != nil {
-				err = werr
+		var err error
+		flushUntil := time.Now().Add(200 * time.Millisecond)
+		if b, ok := s.Conn.(interface{ BeginCloseBudget() time.Time }); ok {
+			if end := b.BeginCloseBudget(); end.Before(flushUntil) {
+				flushUntil = end
 			}
 		}
-		if perr != nil && err == nil {
-			err = perr
-		}
+		s.closed.Store(true)
 		close(s.closeDone)
-		err2 := s.Conn.Close()
-		if err == nil {
-			err = err2
+		// Пытаемся сделать быстрый graceful flush только если нижележащий Write
+		// сейчас не заблокирован; иначе не ждём writeMu, а сразу прерываем I/O
+		// через SetWriteDeadline + Close(), чтобы Close() никогда не зависал.
+		if s.writeMu.TryLock() {
+			s.mu.Lock()
+			buf := s.pending
+			s.pending = nil
+			s.pendingAt = time.Time{}
+			perr := s.pendingErr
+			s.pendingErr = nil
+			s.mu.Unlock()
+			if len(buf) > 0 {
+				if werr := s.flushOnClose(buf, flushUntil); werr != nil {
+					err = werr
+				}
+			}
+			s.writeMu.Unlock()
+			if perr != nil && err == nil {
+				err = perr
+			}
+		} else {
+			_ = s.Conn.SetWriteDeadline(time.Now())
+		}
+		s.closeErr = s.Conn.Close()
+		if err != nil {
+			if s.closeErr == nil {
+				s.closeErr = err
+			} else {
+				s.closeErr = errors.Join(err, s.closeErr)
+			}
 		}
 	})
-	return err
+	return s.closeErr
 }
 
 // SetShaperProfile задаёт профиль паддинга AEAD-конна (вызывается до старта трафика).
