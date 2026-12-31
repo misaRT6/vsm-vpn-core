@@ -379,7 +379,11 @@ func (c *AEADStreamConn) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		var chunk []byte
 		forcedPad := -1
-		if len(p) >= MaxWSChunkSize && c.writeCount.Load() >= 12 && mathrand.IntN(4) != 0 {
+		if c.dirSend == 0x02 {
+			// A server-side bulk write already has enough data for a frame.
+			// Avoid splitting a short tail into multiple transport writes.
+			chunk = p[:min(len(p), MaxWSChunkSize)]
+		} else if len(p) >= MaxWSChunkSize && c.writeCount.Load() >= 12 && mathrand.IntN(4) != 0 {
 			// 75% крупных блоков отправляем под полный 16 КБ HTTP/2 DATA + TLS-рекорд
 			targetChunk := FullTLSRecordBytes - 32
 			if targetChunk > len(p) {

@@ -335,7 +335,7 @@ func denyRespondHTTP(s *EdgeServer, transport string, ip, user string, deny admi
 // runYamuxServerOnConn — общая обвязка: поднять yamux.Server поверх AEAD-конна,
 // привязать closer, отдать accept-loop. Возвращает ошибку только от yamux.Server.
 func (s *EdgeServer) runYamuxServerOnConn(conn net.Conn, user string, v *vsmSession, acl aclSnapshot, tu yamuxTunables, ysessOut func(*yamux.Session)) {
-	ysess, err := yamux.Server(conn, yamuxServerConfig(tu.winMB))
+	ysess, err := yamux.Server(&downlinkWriter{Conn: conn}, yamuxServerConfig(tu.winMB))
 	if err != nil {
 		_ = conn.Close()
 		return

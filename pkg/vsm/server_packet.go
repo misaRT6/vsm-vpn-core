@@ -138,10 +138,10 @@ type packetServerConn struct {
 	reorderOut  <-chan []byte
 	reorderDone <-chan struct{}
 	ring        *proto.DownlinkRing
-	keys       *proto.SessionKeys // S2C-шифрование downlink с учётом эпох ratchet-а
-	local      net.Addr
-	remote     net.Addr
-	writeCtx   context.Context // контекст жизни сессии (для блокирующего PushWait)
+	keys        *proto.SessionKeys // S2C-шифрование downlink с учётом эпох ratchet-а
+	local       net.Addr
+	remote      net.Addr
+	writeCtx    context.Context // контекст жизни сессии (для блокирующего PushWait)
 
 	writeSeq atomic.Uint64
 	onDown   func(int64) // учёт трафика downlink
@@ -574,7 +574,7 @@ func (s *EdgeServer) runPacketYamuxAcceptor(
 		v.release()
 	}()
 
-	streamSess, yerr := yamux.Server(ps.vconn, yamuxServerConfig(tu.winMB))
+	streamSess, yerr := yamux.Server(&downlinkWriter{Conn: ps.vconn}, yamuxServerConfig(tu.winMB))
 	if yerr != nil {
 		return
 	}
@@ -675,6 +675,7 @@ func (s *EdgeServer) handlePacketUpGET(
 	reqCtx, cancelReq := context.WithTimeout(r.Context(), lifetime)
 	defer cancelReq()
 
+	unflushed := 0
 	for {
 		frame, ferr := ps.ring.WaitFrame(reqCtx, offset)
 		if ferr != nil {
@@ -684,8 +685,14 @@ func (s *EdgeServer) handlePacketUpGET(
 		if _, werr := w.Write(frame); werr != nil {
 			return
 		}
-		flusher.Flush()
 		offset++
+		unflushed += len(frame)
+		// Flush immediately before waiting for data. Batch only frames
+		// already queued, with a bound on streaming latency under load.
+		if unflushed >= 64<<10 || offset >= ps.ring.NextSeq() {
+			flusher.Flush()
+			unflushed = 0
+		}
 	}
 }
 

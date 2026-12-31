@@ -356,7 +356,11 @@ func (c *AEADWSConn) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		var chunk []byte
 		forcedPad := -1
-		if len(p) >= MaxWSChunkSize && c.writeCount.Load() >= 12 && mathrand.IntN(4) != 0 {
+		if c.dirSend == 0x02 {
+			// A server-side bulk write already has enough data for a frame.
+			// Avoid splitting a short tail into multiple transport writes.
+			chunk = p[:min(len(p), MaxWSChunkSize)]
+		} else if len(p) >= MaxWSChunkSize && c.writeCount.Load() >= 12 && mathrand.IntN(4) != 0 {
 			// 75% крупных блоков отправляем полным 16 384 B TLS-рекордом (профиль реального HTTPS/HLS видеопотока)
 			// С учётом заголовка WS-фрейма (8 B), FrameHdr (2 B) и AEAD Overhead (16 B) -> ровно 16 384 B TLS AppData
 			targetChunk := FullTLSRecordBytes - 26
